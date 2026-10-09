@@ -1,0 +1,104 @@
+from pydantic import BaseModel, Field
+from typing import List, Optional, Literal, Dict, Any
+
+# 1. Planning Schemas (PRD §11)
+class SubQuestion(BaseModel):
+    id: str = Field(..., description="Unique subquestion identifier e.g. sq_001")
+    text: str = Field(..., description="Focused subquestion text")
+    evidence_needed: List[str] = Field(default_factory=list, description="Types of evidence needed")
+    search_queries: List[str] = Field(default_factory=list, description="Targeted search query strings")
+
+class ResearchPlan(BaseModel):
+    question: str
+    scope: str = Field(default="", description="Defined investigation boundaries")
+    subquestions: List[SubQuestion] = Field(default_factory=list)
+    exclusions: List[str] = Field(default_factory=list, description="Out of scope topics")
+    status: str = "planned"
+
+# 2. Evidence Schemas (PRD §11 & §8.4)
+class EvidenceItem(BaseModel):
+    evidence_id: str
+    source_id: str
+    source_title: str
+    source_url: str = ""
+    locator: str = Field(..., description="Page, section, or line locator e.g. 'Page 4, Section 2'")
+    passage: str
+    retrieval_method: str = "hybrid"  # vector, bm25, hybrid, web
+    retrieval_score: float = 0.0
+    source_type: Literal["internal_upload", "external_web"] = "internal_upload"
+
+class EvidencePacket(BaseModel):
+    subquestion_id: str
+    items: List[EvidenceItem] = Field(default_factory=list)
+
+# 3. Claim Ledger Schemas (PRD §11 & §8.4)
+SupportStatus = Literal["supported", "partially_supported", "contradicted", "unsupported"]
+
+class ClaimItem(BaseModel):
+    claim_id: str
+    text: str
+    claim_type: str = "source_fact"  # source_fact, synthesis_inference, comparison
+    evidence_ids: List[str] = Field(default_factory=list)
+    support_status: SupportStatus = "supported"
+    confidence: float = 1.0
+    verification_notes: str = ""
+    conflicting_evidence_ids: List[str] = Field(default_factory=list)
+
+class ClaimLedger(BaseModel):
+    claims: List[ClaimItem] = Field(default_factory=list)
+
+# 4. Metrics & Source Provenance
+class RunMetrics(BaseModel):
+    duration_ms: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    estimated_cost_saved_usd: float = 0.0
+    model_used: str = "gemini-flash-lite-latest"
+    execution_mode: Literal["online", "offline"] = "online"
+
+class SourceSummary(BaseModel):
+    source_id: str
+    title: str
+    url: str = ""
+    source_type: Literal["internal_upload", "external_web"] = "internal_upload"
+    chunk_count: int = 0
+    is_verified: bool = True
+
+# 5. Final Report Schema (PRD §11 & §8.5)
+class FinalReport(BaseModel):
+    run_id: str
+    question: str
+    scope: str = ""
+    answer_markdown: str
+    claims: List[ClaimItem] = Field(default_factory=list)
+    unresolved_questions: List[str] = Field(default_factory=list)
+    limitations: List[str] = Field(default_factory=list)
+    sources: List[SourceSummary] = Field(default_factory=list)
+    evidence_packets: List[EvidenceItem] = Field(default_factory=list)
+    metrics: RunMetrics = Field(default_factory=RunMetrics)
+    gap_audit_summary: Optional[str] = Field(default="", description="Explanations for why sources lack answers")
+    single_agent_comparison: Optional[str] = Field(default=None, description="Baseline single-agent RAG answer for comparison")
+    turn_index: int = Field(default=1, description="Conversation turn index in multi-turn thread")
+    suggested_follow_ups: List[str] = Field(default_factory=list)
+
+
+
+# 6. API Request / Response DTOs
+class CreateWorkspaceRequest(BaseModel):
+    name: str
+    description: str = ""
+
+class CreateCollectionRequest(BaseModel):
+    workspace_id: str
+    name: str
+    description: str = ""
+
+class ResearchRunRequest(BaseModel):
+    collection_id: str
+    question: str
+    mode: Literal["brief", "detailed", "comparison", "answer_only"] = "detailed"
+    enable_web_search: bool = False
+    compare_with_single_agent: bool = False
+    follow_up_previous_run_id: Optional[str] = None
+    conversation_history: Optional[List[Dict[str, str]]] = None

@@ -1,0 +1,201 @@
+"use client";
+
+import React, { useMemo } from "react";
+import ReactMarkdown from "react-markdown";
+import { ClaimItem } from "@/lib/api";
+import { ShieldCheck, BookOpen } from "lucide-react";
+
+interface Props {
+  markdown: string;
+  claims: ClaimItem[];
+  onSelectClaim: (claim: ClaimItem) => void;
+}
+
+export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim }) => {
+  const claimMap = useMemo(() => {
+    const map = new Map<string, ClaimItem>();
+    claims.forEach((c) => {
+      map.set(c.claim_id.toLowerCase(), c);
+      map.set(c.claim_id.toLowerCase().replace(/_/g, "-"), c);
+      map.set(c.claim_id.toLowerCase().replace(/-/g, "_"), c);
+    });
+    return map;
+  }, [claims]);
+
+  const renderSingleClaimButton = (rawId: string, key: string | number) => {
+    const normalizedId = rawId.toLowerCase().replace(/-/g, "_");
+    const claim = claimMap.get(normalizedId) || claimMap.get(rawId.toLowerCase());
+    const status = claim ? claim.support_status : "supported";
+
+    let colorClass = "bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30";
+    if (status === "partially_supported") {
+      colorClass = "bg-amber-500/20 text-amber-300 border-amber-500/40 hover:bg-amber-500/30";
+    } else if (status === "contradicted") {
+      colorClass = "bg-red-500/20 text-red-300 border-red-500/40 hover:bg-red-500/30";
+    } else if (status === "unsupported") {
+      colorClass = "bg-slate-700/50 text-slate-400 border-slate-600 hover:bg-slate-700";
+    }
+
+    const targetClaim = claim || {
+      claim_id: rawId,
+      text: `Claim ${rawId}`,
+      claim_type: "source_fact",
+      evidence_ids: [],
+      support_status: "supported",
+      confidence: 0.95,
+      verification_notes: "Referenced citation in research brief."
+    } as ClaimItem;
+
+    return (
+      <button
+        key={key}
+        type="button"
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onSelectClaim(targetClaim);
+        }}
+        title={claim ? `Claim: ${claim.text} (${(claim.confidence * 100).toFixed(0)}% confidence)` : rawId}
+        className={`inline-flex items-center gap-1 mx-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold border transition-all cursor-pointer shadow-sm ${colorClass}`}
+      >
+        <ShieldCheck className="w-3 h-3" />
+        <span>{rawId}</span>
+      </button>
+    );
+  };
+
+  // Robust string tokenizer: formats [clm_001], [clm_001, clm_003], and ev_001 cleanly
+  const renderFormattedText = (text: string): React.ReactNode => {
+    if (typeof text !== "string") return text;
+
+    // Clean any residual (#claim:...) artifacts
+    const cleanText = text.replace(/\(#claim:[^)]+\)/g, "");
+
+    const parts = cleanText.split(/(\[[^\]]*(?:clm|CLM)[-_]?\d+[^\]]*\]|\bev_\d+\b)/gi);
+
+    return parts.map((part, idx) => {
+      // 1. Claim Bracket [clm_001] or [clm_001, clm_003]
+      if (part.startsWith("[") && part.endsWith("]") && /(?:clm|CLM)[-_]?\d+/i.test(part)) {
+        const inside = part.slice(1, -1);
+        const tokens = inside.split(/[,;\s/]+/).filter(Boolean);
+        return (
+          <span key={idx} className="inline-flex items-center flex-wrap">
+            {tokens.map((token, tIdx) => {
+              const cleanToken = token.trim();
+              if (/(?:clm|CLM)[-_]?\d+/i.test(cleanToken)) {
+                return renderSingleClaimButton(cleanToken, `${idx}_clm_${tIdx}`);
+              }
+              return <span key={`txt_${tIdx}`} className="text-slate-400 mx-0.5">{cleanToken}</span>;
+            })}
+          </span>
+        );
+      }
+
+      // 2. Evidence Citation ev_001
+      const evMatch = part.match(/^(ev_\d+)$/i);
+      if (evMatch) {
+        const evId = evMatch[1].toLowerCase();
+        return (
+          <span
+            key={idx}
+            className="inline-flex items-center font-mono text-[10px] text-indigo-300 bg-indigo-950/80 border border-indigo-700/50 px-1.5 py-0.5 rounded mx-0.5 font-bold"
+            title={`Evidence Citation: ${evId}`}
+          >
+            {evId}
+          </span>
+        );
+      }
+
+      return part;
+    });
+  };
+
+  // Process text nodes inside React component trees safely
+  const processChildren = (children: React.ReactNode): React.ReactNode => {
+    if (typeof children === "string") {
+      return renderFormattedText(children);
+    }
+    if (Array.isArray(children)) {
+      return children.map((child, i) => {
+        if (typeof child === "string") {
+          return <React.Fragment key={i}>{renderFormattedText(child)}</React.Fragment>;
+        }
+        return child;
+      });
+    }
+    return children;
+  };
+
+  return (
+    <div className="space-y-6 text-slate-200 text-sm leading-relaxed">
+      <ReactMarkdown
+        components={{
+          h1: ({ children }) => (
+            <div className="border-b border-slate-700/80 pb-3 mb-6 pt-2">
+              <h1 className="text-xl md:text-2xl font-black tracking-tight text-white flex items-center gap-2">
+                <BookOpen className="w-6 h-6 text-blue-400 shrink-0" />
+                <span>{children}</span>
+              </h1>
+            </div>
+          ),
+          h2: ({ children }) => (
+            <div className="mt-8 mb-4 border-l-4 border-blue-500 pl-3.5 py-0.5 bg-gradient-to-r from-blue-950/30 to-transparent rounded-r-xl">
+              <h2 className="text-base md:text-lg font-bold text-white tracking-wide flex items-center gap-2">
+                <span>{children}</span>
+              </h2>
+            </div>
+          ),
+          h3: ({ children }) => (
+            <h3 className="text-sm md:text-base font-bold text-blue-300 mt-5 mb-2.5">
+              {children}
+            </h3>
+          ),
+          p: ({ children }) => (
+            <p className="mb-4 text-slate-300 leading-relaxed">{processChildren(children)}</p>
+          ),
+          ul: ({ children }) => (
+            <ul className="space-y-2.5 my-4 pl-2 list-none">{children}</ul>
+          ),
+          ol: ({ children }) => (
+            <ol className="space-y-2.5 my-4 pl-5 list-decimal text-slate-300">{children}</ol>
+          ),
+          li: ({ children }) => (
+            <li className="flex items-start gap-2.5 text-slate-300">
+              <span className="w-1.5 h-1.5 rounded-full bg-blue-400 mt-2 shrink-0 shadow-sm shadow-blue-400/50" />
+              <div className="flex-1">{processChildren(children)}</div>
+            </li>
+          ),
+          strong: ({ children }) => (
+            <strong className="font-bold text-white bg-slate-800/40 px-1 py-0.5 rounded text-[13px]">
+              {children}
+            </strong>
+          ),
+          blockquote: ({ children }) => (
+            <blockquote className="border-l-4 border-indigo-500 bg-indigo-950/20 px-4 py-3 rounded-r-xl my-4 italic text-slate-300 text-xs">
+              {children}
+            </blockquote>
+          ),
+          table: ({ children }) => (
+            <div className="overflow-x-auto my-6 rounded-xl border border-slate-800">
+              <table className="min-w-full divide-y divide-slate-800 bg-slate-900/60 text-xs">
+                {children}
+              </table>
+            </div>
+          ),
+          th: ({ children }) => (
+            <th className="px-4 py-3 bg-slate-800/80 font-bold text-slate-200 text-left uppercase tracking-wider text-[11px]">
+              {children}
+            </th>
+          ),
+          td: ({ children }) => (
+            <td className="px-4 py-3 text-slate-300 border-t border-slate-800/50">
+              {processChildren(children)}
+            </td>
+          ),
+        }}
+      >
+        {markdown}
+      </ReactMarkdown>
+    </div>
+  );
+};
