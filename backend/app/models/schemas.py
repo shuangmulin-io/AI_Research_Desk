@@ -107,19 +107,19 @@ class FinalReport(BaseModel):
 
 # 6. API Request / Response DTOs
 class CreateWorkspaceRequest(BaseModel):
-    name: str
-    description: str = ""
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
 
 class CreateCollectionRequest(BaseModel):
-    workspace_id: str
-    name: str
-    description: str = ""
+    workspace_id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
 
 class ResearchRunRequest(BaseModel):
-    collection_id: str
-    question: str
+    collection_id: str = Field(..., min_length=1, max_length=64)
+    question: str = Field(..., min_length=1, max_length=4000)
     mode: Literal["brief", "detailed", "comparison", "answer_only"] = "detailed"
     enable_web_search: bool = False
     compare_with_single_agent: bool = False
-    follow_up_previous_run_id: Optional[str] = None
-    conversation_history: Optional[List[Dict[str, str]]] = None
+    follow_up_previous_run_id: Optional[str] = Field(default=None, max_length=64)
+    conversation_history: Optional[List[Dict[str, str]]] = Field(default=None, max_length=10)

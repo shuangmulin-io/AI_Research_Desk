@@ -3,12 +3,17 @@ import json
 import logging
 import re
 import asyncio
+import html as html_lib
 import httpx
+import os
+import tempfile
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Dict, List, Optional
-from pydantic import BaseModel
+from typing import Dict, List, Optional, Tuple
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,12 +31,77 @@ from app.models.schemas import (
 from app.services.ingestion import DocumentIngestionService
 from app.services.embeddings import EmbeddingService
 from app.services.web_search import WebSearchService
-from app.crews.flow import ResearchFlowOrchestrator, LLMClient
+from app.crews.flow import ResearchFlowOrchestrator, LLMClient, LLMGenerationError
 from app.api.sse import sse_manager, TERMINAL_EVENTS
 
 logger = logging.getLogger(__name__)
 api_router = APIRouter()
 _active_run_tasks: Dict[str, asyncio.Task] = {}
+_env_write_lock = threading.Lock()
+MAX_CONCURRENT_RUNS = 3
+
+
+class _SafeHTMLTextExtractor(HTMLParser):
+    """Linear-time HTML text and title extractor that skips script/style blocks."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self.text_parts: List[str] = []
+        self.title_parts: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs):
+        tag_l = tag.lower()
+        if tag_l in ("script", "style", "noscript"):
+            self._skip_depth += 1
+        elif tag_l == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag: str):
+        tag_l = tag.lower()
+        if tag_l in ("script", "style", "noscript") and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif tag_l == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str):
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._skip_depth == 0:
+            self.text_parts.append(data)
+
+
+def _extract_html_text_and_title(raw_html: str) -> Tuple[str, str]:
+    parser = _SafeHTMLTextExtractor()
+    parser.feed(raw_html)
+    parser.close()
+    text = re.sub(r"\s+", " ", " ".join(parser.text_parts)).strip()
+    title = html_lib.unescape(" ".join(parser.title_parts))
+    title = re.sub(r"[\x00-\x1f\x7f]+", " ", title)
+    title = re.sub(r"\s+", " ", title).strip()[:180]
+    return text, title
+
+
+def _validate_upload_content(suffix: str, content: bytes) -> str:
+    """Validates basic file magic bytes/encoding and returns a canonical MIME type."""
+    if suffix == ".pdf":
+        if not content.startswith(b"%PDF-"):
+            raise HTTPException(status_code=400, detail="File content does not match '.pdf' format.")
+        return "application/pdf"
+    if suffix == ".docx":
+        if not content.startswith(b"PK\x03\x04"):
+            raise HTTPException(status_code=400, detail="File content does not match '.docx' format.")
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if b"\x00" in content:
+        raise HTTPException(status_code=400, detail=f"File content does not match '{suffix}' text format.")
+    try:
+        content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail=f"File must be valid UTF-8 text for '{suffix}'.")
+    if suffix in (".md", ".markdown"):
+        return "text/markdown"
+    return "text/plain"
 
 @api_router.post("/workspaces")
 async def create_workspace(req: CreateWorkspaceRequest, db: AsyncSession = Depends(get_db)):
@@ -128,6 +198,7 @@ async def upload_document(
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     content = b"".join(chunks_bytes)
+    canonical_mime = _validate_upload_content(suffix, content)
     content_hash = DocumentIngestionService.compute_hash(content)
 
     dup_stmt = select(DocumentEntity).where(
@@ -158,7 +229,7 @@ async def upload_document(
             content_hash=content_hash,
             word_count=word_count,
             chunk_count=len(chunks),
-            mime_type=file.content_type or "text/plain"
+            mime_type=canonical_mime
         )
         db.add(doc_entity)
 
@@ -206,7 +277,7 @@ async def upload_document(
     }
 
 class IngestUrlRequest(BaseModel):
-    url: str
+    url: str = Field(..., min_length=1, max_length=2048)
 
 
 @api_router.post("/collections/{collection_id}/ingest-url")
@@ -242,19 +313,14 @@ async def ingest_url_document(
     except Exception:
         extracted_text = ""
 
+    fallback_text, parsed_title = await asyncio.to_thread(_extract_html_text_and_title, html)
     if not extracted_text.strip():
-        stripped = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", html, flags=re.IGNORECASE)
-        stripped = re.sub(r"<[^>]+>", " ", stripped)
-        extracted_text = re.sub(r"\s+", " ", stripped).strip()
+        extracted_text = fallback_text
 
     if not extracted_text.strip():
         raise HTTPException(status_code=400, detail="Could not extract readable text from URL.")
 
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
-    if title_match:
-        page_title = re.sub(r"\s+", " ", title_match.group(1)).strip()[:180]
-    else:
-        page_title = clean_url[:180]
+    page_title = parsed_title or clean_url[:180]
 
     content_hash = DocumentIngestionService.compute_hash(extracted_text.encode("utf-8"))
     dup_stmt = select(DocumentEntity).where(
@@ -343,13 +409,16 @@ async def delete_document(document_id: str, db: AsyncSession = Depends(get_db)):
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    # Remove physical file from uploads directory
-    try:
-        saved_path = settings.uploads_dir / f"{doc.id}_{doc.filename}"
-        if saved_path.exists():
-            saved_path.unlink()
-    except Exception as e:
-        logger.warning(f"Failed to remove uploaded file {doc.id}_{doc.filename}: {e}")
+    # Remove physical file from uploads directory (skip URL-ingested HTML records)
+    if doc.mime_type != "text/html":
+        try:
+            uploads_root = settings.uploads_dir.resolve()
+            saved_path = (uploads_root / f"{doc.id}_{doc.filename}").resolve()
+            saved_path.relative_to(uploads_root)
+            if saved_path.exists():
+                saved_path.unlink()
+        except Exception as e:
+            logger.warning(f"Failed to remove uploaded file {doc.id}_{doc.filename}: {e}")
 
     await db.delete(doc)
     await db.commit()
@@ -365,8 +434,18 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
     if not col_res.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="Collection not found")
 
-    run_id = f"run_{uuid.uuid4().hex[:8]}"
-    stream_q = sse_manager.create_stream(run_id)
+    # Prune completed tasks and enforce concurrency limit
+    finished_ids = [rid for rid, t in _active_run_tasks.items() if t.done()]
+    for rid in finished_ids:
+        _active_run_tasks.pop(rid, None)
+    if len(_active_run_tasks) >= MAX_CONCURRENT_RUNS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many concurrent research runs active. Please wait for a run to finish.",
+        )
+
+    run_id = f"run_{uuid.uuid4().hex[:16]}"
+    stream_q = sse_manager.create_stream(run_id, active_run_ids=set(_active_run_tasks.keys()))
 
     async def background_task():
         loop = asyncio.get_running_loop()
@@ -424,6 +503,11 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                 {"run_id": run_id, "message": "Research run cancelled by user."},
             )
         except Exception as e:
+            if isinstance(e, LLMGenerationError):
+                err_msg = str(e)
+            else:
+                logger.exception("Research run %s failed unexpectedly", run_id)
+                err_msg = "Research run failed due to an internal error."
             try:
                 async with AsyncSessionLocal() as err_session:
                     err_entity = ResearchRunEntity(
@@ -431,14 +515,14 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                         collection_id=req.collection_id,
                         question=req.question,
                         status="failed",
-                        report_json=json.dumps({"error": str(e)}),
+                        report_json=json.dumps({"error": err_msg}),
                         metrics_json="{}",
                     )
                     err_session.add(err_entity)
                     await err_session.commit()
             except Exception as persist_err:
                 logger.warning("Failed to persist failed run %s: %s", run_id, persist_err)
-            await sse_manager.emit(run_id, "run_failed", {"error": str(e)})
+            await sse_manager.emit(run_id, "run_failed", {"error": err_msg})
         finally:
             _active_run_tasks.pop(run_id, None)
 
@@ -493,11 +577,19 @@ async def delete_research_run(run_id: str, db: AsyncSession = Depends(get_db)):
 @api_router.get("/research/stream/{run_id}")
 async def stream_research_events(run_id: str):
     stream_q = sse_manager.get_stream(run_id)
+    if stream_q is None:
+        raise HTTPException(status_code=404, detail="Research stream not found")
 
     async def event_generator():
         try:
             while True:
-                event_type, msg = await stream_q.get()
+                try:
+                    event_type, msg = await asyncio.wait_for(stream_q.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    if run_id not in _active_run_tasks and stream_q.empty():
+                        break
+                    yield ": keepalive\n\n"
+                    continue
                 yield msg
                 if event_type in TERMINAL_EVENTS:
                     break
@@ -528,11 +620,11 @@ async def health_check():
     }
 
 class SettingsUpdateRequest(BaseModel):
-    app_mode: Optional[str] = None
-    gemini_api_key: Optional[str] = None
-    tavily_api_key: Optional[str] = None
-    local_llm_model: Optional[str] = None
-    online_llm_model: Optional[str] = None
+    app_mode: Optional[str] = Field(default=None, max_length=32)
+    gemini_api_key: Optional[str] = Field(default=None, max_length=256)
+    tavily_api_key: Optional[str] = Field(default=None, max_length=256)
+    local_llm_model: Optional[str] = Field(default=None, max_length=128)
+    online_llm_model: Optional[str] = Field(default=None, max_length=128)
 
 @api_router.get("/settings")
 async def get_settings():
@@ -546,46 +638,66 @@ async def get_settings():
 
 
 def sanitize_config_str(val: Optional[str]) -> str:
-    """Removes newlines and control characters to prevent CRLF injection in .env."""
+    """Removes control characters and Unicode line separators to prevent .env injection."""
     if not val:
         return ""
-    return re.sub(r"[\r\n\x00]", "", val).strip()
+    return re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]", "", val).strip()
 
 def update_env_file(env_path: Path, updates: dict):
-    """Updates key-value pairs in .env safely in-place without destroying other variables or comments."""
-    lines = []
-    found_keys = set()
-    
-    if env_path.exists():
-        raw_lines = env_path.read_text(encoding="utf-8").splitlines()
-        for line in raw_lines:
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#") and "=" in stripped:
-                k, _ = stripped.split("=", 1)
-                k_clean = k.strip()
-                if k_clean in updates:
-                    val = sanitize_config_str(str(updates[k_clean]))
-                    lines.append(f"{k_clean}={val}")
-                    found_keys.add(k_clean)
-                    continue
-            lines.append(line)
-            
-    # Append any keys that didn't already exist in the file
-    for k, v in updates.items():
-        if k not in found_keys:
-            val = sanitize_config_str(str(v))
-            lines.append(f"{k}={val}")
-            
-    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    """Updates key-value pairs in .env atomically with a lock without destroying comments."""
+    with _env_write_lock:
+        lines = []
+        found_keys = set()
+
+        if env_path.exists():
+            raw_lines = env_path.read_text(encoding="utf-8").splitlines()
+            for line in raw_lines:
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k, _ = stripped.split("=", 1)
+                    k_clean = k.strip()
+                    if k_clean in updates:
+                        val = sanitize_config_str(str(updates[k_clean]))
+                        lines.append(f"{k_clean}={val}")
+                        found_keys.add(k_clean)
+                        continue
+                lines.append(line)
+
+        for k, v in updates.items():
+            if k not in found_keys:
+                val = sanitize_config_str(str(v))
+                lines.append(f"{k}={val}")
+
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = "\n".join(lines) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(env_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_name, env_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 @api_router.post("/settings")
 async def update_settings(req: SettingsUpdateRequest):
+    # Validate ALL fields into locals before mutating global settings (atomic update)
+    new_mode: Optional[str] = None
+    new_gemini: Optional[str] = None
+    new_tavily: Optional[str] = None
+    new_local_model: Optional[str] = None
+    new_online_model: Optional[str] = None
     reset_cache = False
 
     if req.app_mode is not None:
         cleaned_mode = sanitize_config_str(req.app_mode)
-        if cleaned_mode in ["online", "offline"]:
-            settings.app_mode = cleaned_mode
+        if cleaned_mode in ("online", "offline"):
+            new_mode = cleaned_mode
             reset_cache = True
         else:
             raise HTTPException(status_code=400, detail="Invalid app_mode. Must be 'online' or 'offline'.")
@@ -593,38 +705,50 @@ async def update_settings(req: SettingsUpdateRequest):
     if req.gemini_api_key is not None and "..." not in req.gemini_api_key and "***" not in req.gemini_api_key:
         cleaned_gemini = sanitize_config_str(req.gemini_api_key)
         if cleaned_gemini:
-            if not re.match(r"^[a-zA-Z0-9_\-.]+$", cleaned_gemini):
+            if not re.fullmatch(r"[a-zA-Z0-9_\-.]+", cleaned_gemini):
                 raise HTTPException(status_code=400, detail="Invalid Gemini API key format.")
-            settings.gemini_api_key = cleaned_gemini
+            new_gemini = cleaned_gemini
             reset_cache = True
 
     if req.tavily_api_key is not None and "..." not in req.tavily_api_key and "***" not in req.tavily_api_key:
         cleaned_tavily = sanitize_config_str(req.tavily_api_key)
         if cleaned_tavily:
-            if not re.match(r"^[a-zA-Z0-9_\-.]+$", cleaned_tavily):
+            if not re.fullmatch(r"[a-zA-Z0-9_\-.]+", cleaned_tavily):
                 raise HTTPException(status_code=400, detail="Invalid Tavily API key format.")
-            settings.tavily_api_key = cleaned_tavily
+            new_tavily = cleaned_tavily
 
     if req.local_llm_model is not None:
         cleaned_model = sanitize_config_str(req.local_llm_model)
         if cleaned_model:
-            if not re.match(r"^[a-zA-Z0-9_.:\-/]+$", cleaned_model):
+            if not re.fullmatch(r"[a-zA-Z0-9_.:\-/]+", cleaned_model):
                 raise HTTPException(
                     status_code=400,
                     detail="Invalid local_llm_model identifier. Only alphanumeric, colon, dash, underscore, slash, and dot characters allowed."
                 )
-            settings.local_llm_model = cleaned_model
+            new_local_model = cleaned_model
 
     if req.online_llm_model is not None:
         cleaned_online = sanitize_config_str(req.online_llm_model)
         if cleaned_online:
-            if not re.match(r"^[a-zA-Z0-9_.:\-/]+$", cleaned_online):
+            if not re.fullmatch(r"[a-zA-Z0-9_.:\-/]+", cleaned_online):
                 raise HTTPException(
                     status_code=400,
                     detail="Invalid online_llm_model identifier. Only alphanumeric, colon, dash, underscore, slash, and dot characters allowed."
                 )
-            settings.online_llm_model = cleaned_online
+            new_online_model = cleaned_online
             reset_cache = True
+
+    # Apply validated updates
+    if new_mode is not None:
+        settings.app_mode = new_mode
+    if new_gemini is not None:
+        settings.gemini_api_key = new_gemini
+    if new_tavily is not None:
+        settings.tavily_api_key = new_tavily
+    if new_local_model is not None:
+        settings.local_llm_model = new_local_model
+    if new_online_model is not None:
+        settings.online_llm_model = new_online_model
 
     if reset_cache:
         LLMClient.reset_model_cache()
@@ -705,7 +829,13 @@ async def verify_gemini_key(req: VerifyKeyRequest):
             "detected_model": chosen,
         }
     except Exception as e:
-        return {"valid": False, "error": str(e)}
+        logger.warning("Gemini key verification failed: %s", e)
+        err_lower = str(e).lower()
+        if any(tok in err_lower for tok in ("api key", "invalid", "401", "403")):
+            return {"valid": False, "error": "Gemini API key appears invalid or unauthorized."}
+        if "429" in err_lower or "quota" in err_lower:
+            return {"valid": False, "error": "Gemini API quota exceeded. Please try again later."}
+        return {"valid": False, "error": "Could not verify Gemini API key with Google."}
 
 class ResetDataRequest(BaseModel):
     confirm_phrase: str = ""
@@ -766,12 +896,13 @@ async def reset_all_data(
             "workspace_id": ws_id,
             "collection_id": col_id
         }
-    except Exception as e:
+    except Exception:
         await db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to reset data: {str(e)}")
+        logger.exception("Failed to reset workspace data")
+        raise HTTPException(status_code=500, detail="Failed to reset workspace data.")
 
 class OllamaPullRequest(BaseModel):
-    model_name: str
+    model_name: str = Field(..., min_length=1, max_length=128)
 
 @api_router.get("/ollama/status")
 async def get_ollama_status():
@@ -933,15 +1064,17 @@ async def pull_ollama_model(req: OllamaPullRequest):
                     "message": f"Model '{model_name}' successfully downloaded into Ollama."
                 }
             else:
+                logger.warning("Ollama pull failed with HTTP %s: %s", resp.status_code, (resp.text or "")[:240])
                 return {
                     "status": "error",
                     "status_code": resp.status_code,
-                    "detail": resp.text
+                    "detail": f"Ollama returned HTTP {resp.status_code} while pulling model."
                 }
     except Exception as e:
+        logger.warning("Ollama pull connection error: %s", e)
         raise HTTPException(
             status_code=502,
-            detail=f"Could not connect to Ollama service on {base_url}: {str(e)}"
+            detail="Could not connect to the local Ollama service."
         )
 
 
