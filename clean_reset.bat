@@ -19,8 +19,8 @@ if /i "%CONFIRM%" neq "Y" (
 
 echo.
 echo [1/4] Terminating running servers on ports 8000 and 3000...
-for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":8000" ^| findstr "LISTENING"') do taskkill /f /pid %%a >nul 2>&1
-for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":3000" ^| findstr "LISTENING"') do taskkill /f /pid %%a >nul 2>&1
+for /f "tokens=5" %%a in ('netstat -aon ^| findstr /R /C:":8000 .*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
+for /f "tokens=5" %%a in ('netstat -aon ^| findstr /R /C:":3000 .*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
 
 echo [2/4] Wiping database and uploaded files...
 if exist "%~dp0backend\data" (

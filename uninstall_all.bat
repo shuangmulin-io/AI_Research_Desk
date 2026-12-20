@@ -21,8 +21,8 @@ if /i "%CONFIRM%" neq "Y" (
 
 echo.
 echo [1/6] Stopping running processes...
-for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":8000" ^| findstr "LISTENING"') do taskkill /f /pid %%a >nul 2>&1
-for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":3000" ^| findstr "LISTENING"') do taskkill /f /pid %%a >nul 2>&1
+for /f "tokens=5" %%a in ('netstat -aon ^| findstr /R /C:":8000 .*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
+for /f "tokens=5" %%a in ('netstat -aon ^| findstr /R /C:":3000 .*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
 
 echo [2/6] Deleting backend Python virtual environment (backend\venv)...
 if exist "%~dp0backend\venv" (

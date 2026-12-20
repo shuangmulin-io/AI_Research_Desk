@@ -54,6 +54,16 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization", "Accept", "Cache-Control"],
 )
 
+
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 app.include_router(api_router, prefix="/api")
 
 if __name__ == "__main__":

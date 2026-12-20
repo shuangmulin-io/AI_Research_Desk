@@ -121,3 +121,25 @@ def test_upload_rejects_mismatched_magic_bytes_and_null_text():
     )
     assert res_txt.status_code == 400
     assert "does not match" in res_txt.json()["detail"]
+
+
+def test_security_headers_clear_gemini_key_and_ollama_url_validation():
+    from app.core.config import _validated_ollama_url
+
+    client = TestClient(app)
+    res_health = client.get("/api/health")
+    assert res_health.status_code == 200
+    assert res_health.headers.get("x-content-type-options") == "nosniff"
+    assert res_health.headers.get("cache-control") == "no-store"
+
+    assert _validated_ollama_url("ftp://bad:11434") == "http://localhost:11434"
+    assert _validated_ollama_url("http://127.0.0.1:11434") == "http://127.0.0.1:11434"
+
+    prev_key = settings.gemini_api_key
+    settings.gemini_api_key = "AIzaSyTempKey_ToClear"
+    try:
+        res_clear = client.post("/api/settings", json={"clear_gemini_key": True})
+        assert res_clear.status_code == 200
+        assert settings.gemini_api_key == ""
+    finally:
+        settings.gemini_api_key = prev_key

@@ -623,6 +623,8 @@ class SettingsUpdateRequest(BaseModel):
     app_mode: Optional[str] = Field(default=None, max_length=32)
     gemini_api_key: Optional[str] = Field(default=None, max_length=256)
     tavily_api_key: Optional[str] = Field(default=None, max_length=256)
+    clear_gemini_key: bool = False
+    clear_tavily_key: bool = False
     local_llm_model: Optional[str] = Field(default=None, max_length=128)
     online_llm_model: Optional[str] = Field(default=None, max_length=128)
 
@@ -741,9 +743,14 @@ async def update_settings(req: SettingsUpdateRequest):
     # Apply validated updates
     if new_mode is not None:
         settings.app_mode = new_mode
-    if new_gemini is not None:
+    if req.clear_gemini_key:
+        settings.gemini_api_key = ""
+        reset_cache = True
+    elif new_gemini is not None:
         settings.gemini_api_key = new_gemini
-    if new_tavily is not None:
+    if req.clear_tavily_key:
+        settings.tavily_api_key = ""
+    elif new_tavily is not None:
         settings.tavily_api_key = new_tavily
     if new_local_model is not None:
         settings.local_llm_model = new_local_model

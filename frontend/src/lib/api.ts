@@ -176,7 +176,7 @@ export const api = {
 
   async getCollections(workspaceId?: string): Promise<Collection[]> {
     const url = workspaceId
-      ? `${API_BASE_URL}/collections?workspace_id=${workspaceId}&_t=${Date.now()}`
+      ? `${API_BASE_URL}/collections?workspace_id=${encodeURIComponent(workspaceId)}&_t=${Date.now()}`
       : `${API_BASE_URL}/collections?_t=${Date.now()}`;
     return fetchJson(url, { cache: "no-store" });
   },
@@ -192,7 +192,7 @@ export const api = {
   async uploadDocument(collectionId: string, file: File): Promise<DocumentItem> {
     const formData = new FormData();
     formData.append("file", file);
-    const res = await fetch(`${API_BASE_URL}/collections/${collectionId}/upload`, {
+    const res = await fetch(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/upload`, {
       method: "POST",
       body: formData,
     });
@@ -204,11 +204,11 @@ export const api = {
   },
 
   async getDocuments(collectionId: string): Promise<DocumentItem[]> {
-    return fetchJson(`${API_BASE_URL}/collections/${collectionId}/documents?_t=${Date.now()}`, { cache: "no-store" });
+    return fetchJson(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/documents?_t=${Date.now()}`, { cache: "no-store" });
   },
 
   async deleteDocument(documentId: string): Promise<{ status: string; deleted_document_id: string }> {
-    return fetchJson(`${API_BASE_URL}/documents/${documentId}`, {
+    return fetchJson(`${API_BASE_URL}/documents/${encodeURIComponent(documentId)}`, {
       method: "DELETE",
     });
   },
@@ -230,25 +230,25 @@ export const api = {
   },
 
   async cancelRun(runId: string): Promise<{ status: string; run_id: string }> {
-    return fetchJson(`${API_BASE_URL}/research/runs/${runId}/cancel`, {
+    return fetchJson(`${API_BASE_URL}/research/runs/${encodeURIComponent(runId)}/cancel`, {
       method: "POST",
     });
   },
 
   async getCollectionRuns(collectionId: string): Promise<SavedRunSummary[]> {
-    return fetchJson(`${API_BASE_URL}/collections/${collectionId}/runs?_t=${Date.now()}`, {
+    return fetchJson(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/runs?_t=${Date.now()}`, {
       cache: "no-store",
     });
   },
 
   async deleteRun(runId: string): Promise<{ status: string; deleted_run_id: string }> {
-    return fetchJson(`${API_BASE_URL}/research/runs/${runId}`, {
+    return fetchJson(`${API_BASE_URL}/research/runs/${encodeURIComponent(runId)}`, {
       method: "DELETE",
     });
   },
 
   async ingestUrl(collectionId: string, url: string): Promise<DocumentItem> {
-    return fetchJson(`${API_BASE_URL}/collections/${collectionId}/ingest-url`, {
+    return fetchJson(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/ingest-url`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url }),
@@ -256,7 +256,7 @@ export const api = {
   },
 
   async getRunReport(runId: string): Promise<FinalReport> {
-    return fetchJson(`${API_BASE_URL}/research/runs/${runId}?_t=${Date.now()}`, { cache: "no-store" });
+    return fetchJson(`${API_BASE_URL}/research/runs/${encodeURIComponent(runId)}?_t=${Date.now()}`, { cache: "no-store" });
   },
 
   async getOllamaStatus(): Promise<{

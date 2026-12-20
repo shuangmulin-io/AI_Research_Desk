@@ -705,7 +705,7 @@ class ResearchFlowOrchestrator:
         mode: str = "detailed",
     ) -> FinalReport:
         start_time = time.time()
-        run_id = run_id or f"run_{uuid.uuid4().hex[:8]}"
+        run_id = run_id or f"run_{uuid.uuid4().hex[:16]}"
         usage = UsageAccumulator()
         usage_token = _usage_var.set(usage)
 
