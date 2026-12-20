@@ -1,10 +1,11 @@
 import uuid
 import json
+import logging
 import re
 import asyncio
 import httpx
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -22,10 +23,13 @@ from app.models.schemas import (
 )
 from app.services.ingestion import DocumentIngestionService
 from app.services.embeddings import EmbeddingService
-from app.crews.flow import ResearchFlowOrchestrator
-from app.api.sse import sse_manager
+from app.services.web_search import WebSearchService
+from app.crews.flow import ResearchFlowOrchestrator, LLMClient
+from app.api.sse import sse_manager, TERMINAL_EVENTS
 
+logger = logging.getLogger(__name__)
 api_router = APIRouter()
+_active_run_tasks: Dict[str, asyncio.Task] = {}
 
 @api_router.post("/workspaces")
 async def create_workspace(req: CreateWorkspaceRequest, db: AsyncSession = Depends(get_db)):
@@ -60,10 +64,8 @@ async def list_collections(workspace_id: str = Query(None), db: AsyncSession = D
     collections = res.scalars().all()
     return [{"id": c.id, "workspace_id": c.workspace_id, "name": c.name, "description": c.description} for c in collections]
 
-import re
-
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024  # 25 MB
-ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".md", ".markdown", ".txt"}
+ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".md", ".markdown", ".txt", ".docx"}
 
 @api_router.post("/collections/{collection_id}/upload")
 async def upload_document(
@@ -82,7 +84,7 @@ async def upload_document(
     if suffix not in ALLOWED_UPLOAD_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file type '{suffix}'. Allowed formats: .pdf, .md, .markdown, .txt"
+            detail=f"Unsupported file type '{suffix}'. Allowed formats: .pdf, .md, .markdown, .txt, .docx"
         )
 
     # 2. Sanitize filename and prevent path traversal
@@ -136,43 +138,175 @@ async def upload_document(
 
     saved_path.write_bytes(content)
 
-    chunks, word_count = DocumentIngestionService.parse_and_chunk(saved_path, safe_filename)
-    
-    chunk_texts = [c.text for c in chunks]
-    embeddings = EmbeddingService.get_embeddings_batch(chunk_texts)
+    try:
+        chunks, word_count = DocumentIngestionService.parse_and_chunk(saved_path, safe_filename)
 
-    doc_entity = DocumentEntity(
-        id=file_id,
-        collection_id=collection_id,
-        filename=safe_filename,
-        content_hash=content_hash,
-        word_count=word_count,
-        chunk_count=len(chunks),
-        mime_type=file.content_type or "text/plain"
-    )
-    db.add(doc_entity)
-
-    for i, c in enumerate(chunks):
-        chunk_emb = embeddings[i] if i < len(embeddings) else []
-        meta = {"page": c.metadata.get("page"), "heading": c.metadata.get("heading"), "embedding": chunk_emb}
-        chunk_entity = ChunkEntity(
-            id=f"{file_id}_chk_{c.chunk_index:03d}",
-            document_id=file_id,
-            collection_id=collection_id,
-            chunk_index=c.chunk_index,
-            locator=c.locator,
-            text=c.text,
-            metadata_json=json.dumps(meta)
+        chunk_texts = [c.text for c in chunks]
+        embeddings = await EmbeddingService.get_embeddings_batch_async(
+            chunk_texts, task_type="RETRIEVAL_DOCUMENT"
         )
-        db.add(chunk_entity)
+        active_emb_model = EmbeddingService.get_active_embedding_model()
 
-    await db.commit()
+        doc_entity = DocumentEntity(
+            id=file_id,
+            collection_id=collection_id,
+            filename=safe_filename,
+            content_hash=content_hash,
+            word_count=word_count,
+            chunk_count=len(chunks),
+            mime_type=file.content_type or "text/plain"
+        )
+        db.add(doc_entity)
+
+        for i, c in enumerate(chunks):
+            chunk_emb = embeddings[i] if i < len(embeddings) else []
+            meta = {
+                "page": c.metadata.get("page"),
+                "heading": c.metadata.get("heading"),
+                "embedding": chunk_emb,
+                "embedding_model": active_emb_model,
+                "embedding_dim": len(chunk_emb),
+            }
+            chunk_entity = ChunkEntity(
+                id=f"{file_id}_chk_{c.chunk_index:03d}",
+                document_id=file_id,
+                collection_id=collection_id,
+                chunk_index=c.chunk_index,
+                locator=c.locator,
+                text=c.text,
+                metadata_json=json.dumps(meta)
+            )
+            db.add(chunk_entity)
+
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            saved_path.unlink(missing_ok=True)
+        except Exception as cleanup_err:
+            logger.warning("Failed to remove orphan upload %s: %s", saved_path, cleanup_err)
+        raise
     return {
         "document_id": file_id,
         "filename": safe_filename,
         "word_count": word_count,
         "chunk_count": len(chunks)
     }
+
+class IngestUrlRequest(BaseModel):
+    url: str
+
+
+@api_router.post("/collections/{collection_id}/ingest-url")
+async def ingest_url_document(
+    collection_id: str,
+    req: IngestUrlRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    col_stmt = select(CollectionEntity).where(CollectionEntity.id == collection_id)
+    col_res = await db.execute(col_stmt)
+    if not col_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Collection not found")
+
+    clean_url = (req.url or "").strip()
+    if not clean_url or not await WebSearchService.is_safe_public_url_async(clean_url):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or disallowed URL. Provide a public http:// or https:// URL.",
+        )
+
+    html = await WebSearchService._safe_fetch_html(clean_url)
+    if not html:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not fetch readable content from the provided URL.",
+        )
+
+    extracted_text = ""
+    try:
+        import trafilatura
+
+        extracted_text = (await asyncio.to_thread(trafilatura.extract, html)) or ""
+    except Exception:
+        extracted_text = ""
+
+    if not extracted_text.strip():
+        stripped = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", html, flags=re.IGNORECASE)
+        stripped = re.sub(r"<[^>]+>", " ", stripped)
+        extracted_text = re.sub(r"\s+", " ", stripped).strip()
+
+    if not extracted_text.strip():
+        raise HTTPException(status_code=400, detail="Could not extract readable text from URL.")
+
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
+    if title_match:
+        page_title = re.sub(r"\s+", " ", title_match.group(1)).strip()[:180]
+    else:
+        page_title = clean_url[:180]
+
+    content_hash = DocumentIngestionService.compute_hash(extracted_text.encode("utf-8"))
+    dup_stmt = select(DocumentEntity).where(
+        DocumentEntity.collection_id == collection_id,
+        DocumentEntity.content_hash == content_hash,
+    )
+    dup_res = await db.execute(dup_stmt)
+    if dup_res.scalar_one_or_none():
+        raise HTTPException(
+            status_code=409,
+            detail="Web page with identical content already exists in this collection",
+        )
+
+    doc_id = str(uuid.uuid4())
+    chunks, word_count = DocumentIngestionService.chunk_web_text(extracted_text, page_title, clean_url)
+    chunk_texts = [c.text for c in chunks]
+    embeddings = await EmbeddingService.get_embeddings_batch_async(
+        chunk_texts, task_type="RETRIEVAL_DOCUMENT"
+    )
+    active_emb_model = EmbeddingService.get_active_embedding_model()
+
+    doc_entity = DocumentEntity(
+        id=doc_id,
+        collection_id=collection_id,
+        filename=page_title[:255],
+        content_hash=content_hash,
+        word_count=word_count,
+        chunk_count=len(chunks),
+        mime_type="text/html",
+    )
+    db.add(doc_entity)
+
+    for i, c in enumerate(chunks):
+        chunk_emb = embeddings[i] if i < len(embeddings) else []
+        meta = {
+            "url": clean_url,
+            "title": page_title,
+            "embedding": chunk_emb,
+            "embedding_model": active_emb_model,
+            "embedding_dim": len(chunk_emb),
+        }
+        db.add(
+            ChunkEntity(
+                id=f"{doc_id}_chk_{c.chunk_index:03d}",
+                document_id=doc_id,
+                collection_id=collection_id,
+                chunk_index=c.chunk_index,
+                locator=c.locator,
+                text=c.text,
+                metadata_json=json.dumps(meta),
+            )
+        )
+
+    await db.commit()
+    return {
+        "document_id": doc_id,
+        "id": doc_id,
+        "filename": page_title[:255],
+        "title": page_title[:255],
+        "url": clean_url,
+        "word_count": word_count,
+        "chunk_count": len(chunks),
+    }
+
 
 @api_router.get("/collections/{collection_id}/documents")
 async def list_documents(collection_id: str, db: AsyncSession = Depends(get_db)):
@@ -223,7 +357,7 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
     stream_q = sse_manager.create_stream(run_id)
 
     async def background_task():
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         def on_event(event_type: str, data: dict):
             asyncio.run_coroutine_threadsafe(
                 sse_manager.emit(run_id, event_type, data),
@@ -242,7 +376,9 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                     compare_with_single_agent=req.compare_with_single_agent,
                     conversation_history=req.conversation_history,
                     turn_index=turn_idx,
-                    event_callback=on_event
+                    event_callback=on_event,
+                    run_id=run_id,
+                    mode=req.mode,
                 )
 
                 run_entity = ResearchRunEntity(
@@ -250,15 +386,97 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                     collection_id=req.collection_id,
                     question=req.question,
                     status="completed",
-                    report_json=report.model_dump_json()
+                    report_json=report.model_dump_json(),
+                    metrics_json=report.metrics.model_dump_json(),
                 )
                 session.add(run_entity)
                 await session.commit()
+        except asyncio.CancelledError:
+            try:
+                async with AsyncSessionLocal() as cancel_session:
+                    cancel_entity = ResearchRunEntity(
+                        id=run_id,
+                        collection_id=req.collection_id,
+                        question=req.question,
+                        status="cancelled",
+                        report_json=json.dumps({"status": "cancelled"}),
+                        metrics_json="{}",
+                    )
+                    cancel_session.add(cancel_entity)
+                    await cancel_session.commit()
+            except Exception as persist_err:
+                logger.warning("Failed to persist cancelled run %s: %s", run_id, persist_err)
+            await sse_manager.emit(
+                run_id,
+                "run_cancelled",
+                {"run_id": run_id, "message": "Research run cancelled by user."},
+            )
         except Exception as e:
+            try:
+                async with AsyncSessionLocal() as err_session:
+                    err_entity = ResearchRunEntity(
+                        id=run_id,
+                        collection_id=req.collection_id,
+                        question=req.question,
+                        status="failed",
+                        report_json=json.dumps({"error": str(e)}),
+                        metrics_json="{}",
+                    )
+                    err_session.add(err_entity)
+                    await err_session.commit()
+            except Exception as persist_err:
+                logger.warning("Failed to persist failed run %s: %s", run_id, persist_err)
             await sse_manager.emit(run_id, "run_failed", {"error": str(e)})
+        finally:
+            _active_run_tasks.pop(run_id, None)
 
-    asyncio.create_task(background_task())
+    task = asyncio.create_task(background_task())
+    _active_run_tasks[run_id] = task
     return {"run_id": run_id, "status": "running"}
+
+
+@api_router.post("/research/runs/{run_id}/cancel")
+async def cancel_research_run(run_id: str):
+    task = _active_run_tasks.get(run_id)
+    if task is not None and not task.done():
+        task.cancel()
+        return {"status": "cancelling", "run_id": run_id}
+    return {"status": "not_running", "run_id": run_id}
+
+
+@api_router.get("/collections/{collection_id}/runs")
+async def list_collection_runs(collection_id: str, db: AsyncSession = Depends(get_db)):
+    stmt = (
+        select(ResearchRunEntity)
+        .where(ResearchRunEntity.collection_id == collection_id)
+        .order_by(ResearchRunEntity.created_at.desc())
+        .limit(50)
+    )
+    res = await db.execute(stmt)
+    runs = res.scalars().all()
+    return [
+        {
+            "id": r.id,
+            "collection_id": r.collection_id,
+            "question": r.question,
+            "status": r.status,
+            "created_at": r.created_at,
+            "metrics": json.loads(r.metrics_json or "{}"),
+        }
+        for r in runs
+    ]
+
+
+@api_router.delete("/research/runs/{run_id}")
+async def delete_research_run(run_id: str, db: AsyncSession = Depends(get_db)):
+    stmt = select(ResearchRunEntity).where(ResearchRunEntity.id == run_id)
+    res = await db.execute(stmt)
+    run = res.scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    await db.delete(run)
+    await db.commit()
+    return {"status": "success", "deleted_run_id": run_id}
 
 @api_router.get("/research/stream/{run_id}")
 async def stream_research_events(run_id: str):
@@ -267,9 +485,9 @@ async def stream_research_events(run_id: str):
     async def event_generator():
         try:
             while True:
-                msg = await stream_q.get()
+                event_type, msg = await stream_q.get()
                 yield msg
-                if "run_completed" in msg or "run_failed" in msg:
+                if event_type in TERMINAL_EVENTS:
                     break
         finally:
             sse_manager.close_stream(run_id)
@@ -283,7 +501,10 @@ async def get_research_run(run_id: str, db: AsyncSession = Depends(get_db)):
     run = res.scalar_one_or_none()
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
-    return json.loads(run.report_json or "{}")
+    payload = json.loads(run.report_json or "{}")
+    if run.status != "completed":
+        return {"run_id": run.id, "status": run.status, **payload}
+    return payload
 
 @api_router.get("/health")
 async def health_check():
@@ -295,10 +516,11 @@ async def health_check():
     }
 
 class SettingsUpdateRequest(BaseModel):
-    app_mode: str
+    app_mode: Optional[str] = None
     gemini_api_key: Optional[str] = None
     tavily_api_key: Optional[str] = None
     local_llm_model: Optional[str] = None
+    online_llm_model: Optional[str] = None
 
 @api_router.get("/settings")
 async def get_settings():
@@ -346,10 +568,13 @@ def update_env_file(env_path: Path, updates: dict):
 
 @api_router.post("/settings")
 async def update_settings(req: SettingsUpdateRequest):
-    if req.app_mode:
+    reset_cache = False
+
+    if req.app_mode is not None:
         cleaned_mode = sanitize_config_str(req.app_mode)
         if cleaned_mode in ["online", "offline"]:
             settings.app_mode = cleaned_mode
+            reset_cache = True
         else:
             raise HTTPException(status_code=400, detail="Invalid app_mode. Must be 'online' or 'offline'.")
 
@@ -359,6 +584,7 @@ async def update_settings(req: SettingsUpdateRequest):
             if not re.match(r"^[a-zA-Z0-9_\-.]+$", cleaned_gemini):
                 raise HTTPException(status_code=400, detail="Invalid Gemini API key format.")
             settings.gemini_api_key = cleaned_gemini
+            reset_cache = True
 
     if req.tavily_api_key is not None and "..." not in req.tavily_api_key and "***" not in req.tavily_api_key:
         cleaned_tavily = sanitize_config_str(req.tavily_api_key)
@@ -376,13 +602,28 @@ async def update_settings(req: SettingsUpdateRequest):
                     detail="Invalid local_llm_model identifier. Only alphanumeric, colon, dash, underscore, slash, and dot characters allowed."
                 )
             settings.local_llm_model = cleaned_model
+
+    if req.online_llm_model is not None:
+        cleaned_online = sanitize_config_str(req.online_llm_model)
+        if cleaned_online:
+            if not re.match(r"^[a-zA-Z0-9_.:\-/]+$", cleaned_online):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid online_llm_model identifier. Only alphanumeric, colon, dash, underscore, slash, and dot characters allowed."
+                )
+            settings.online_llm_model = cleaned_online
+            reset_cache = True
+
+    if reset_cache:
+        LLMClient.reset_model_cache()
     
     # Persist in-place safely without CRLF injection
-    env_path = Path(__file__).resolve().parent.parent.parent / ".env"
+    env_path = settings.env_file_path
     update_env_file(env_path, {
         "APP_MODE": settings.app_mode,
         "GEMINI_API_KEY": settings.gemini_api_key,
         "TAVILY_API_KEY": settings.tavily_api_key,
+        "ONLINE_LLM_MODEL": settings.online_llm_model,
         "OLLAMA_BASE_URL": settings.ollama_base_url,
         "LOCAL_LLM_MODEL": settings.local_llm_model,
         "LOCAL_EMBEDDING_MODEL": settings.local_embedding_model,
@@ -401,47 +642,58 @@ class VerifyKeyRequest(BaseModel):
 
 @api_router.post("/settings/verify-gemini")
 async def verify_gemini_key(req: VerifyKeyRequest):
-    key_to_test = (req.key or "").strip()
-    if not key_to_test or "..." in key_to_test or "***" in key_to_test:
-        key_to_test = settings.gemini_api_key
+    provided_key = (req.key or "").strip()
+    using_saved_key = not provided_key or "..." in provided_key or "***" in provided_key
+    key_to_test = settings.gemini_api_key if using_saved_key else provided_key
 
     if not key_to_test:
         return {"valid": False, "error": "No API key provided. Please paste your Gemini API key."}
 
     try:
-        import google.generativeai as genai
-        genai.configure(api_key=key_to_test)
-        
+        from google import genai
+
+        client = genai.Client(api_key=key_to_test)
+
         # Discover available models supported by this specific API key
         available = []
-        for m in genai.list_models():
-          if "generateContent" in getattr(m, "supported_generation_methods", []):
-            available.append(m.name.replace("models/", ""))
+        pager = await client.aio.models.list()
+        async for m in pager:
+            actions = getattr(m, "supported_actions", None) or []
+            if "generateContent" in actions and getattr(m, "name", None):
+                available.append(m.name.removeprefix("models/"))
 
         if not available:
-          return {
-              "valid": False,
-              "error": (
-                  "Connected to Google, but no text generation models are"
-                  " enabled for this key."
-              ),
-          }
+            return {
+                "valid": False,
+                "error": (
+                    "Connected to Google, but no text generation models are"
+                    " enabled for this key."
+                ),
+            }
 
-        # Pick preferred model
-        chosen = "gemini-flash-lite-latest"
-        if chosen not in available:
-          chosen = next((m for m in available if "flash" in m), available[0])
+        # Pick preferred current model
+        preferred_models = [
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "gemini-4-neon",
+            "gemini-flash-lite-latest",
+        ]
+        chosen = next((p for p in preferred_models if p in available), None)
+        if not chosen:
+            chosen = next((m for m in available if "flash" in m), available[0])
 
-        settings.online_llm_model = chosen
-        model = genai.GenerativeModel(chosen)
-        resp = model.generate_content("Ping")
+        if using_saved_key or key_to_test == settings.gemini_api_key:
+            settings.online_llm_model = chosen
+            LLMClient.reset_model_cache()
+        await client.aio.models.generate_content(model=chosen, contents="Ping")
         return {
             "valid": True,
             "message": f"API Key is valid and active! (Connected to {chosen})",
             "detected_model": chosen,
         }
     except Exception as e:
-      return {"valid": False, "error": str(e)}
+        return {"valid": False, "error": str(e)}
 
 class ResetDataRequest(BaseModel):
     confirm_phrase: str = ""
@@ -549,6 +801,101 @@ async def get_ollama_status():
         "configured_model": configured_model,
         "model_installed": False
     }
+
+
+@api_router.get("/provider/status")
+async def get_provider_status():
+    """Returns live readiness status for the active Online (Gemini) or Offline (Ollama) provider."""
+    if settings.app_mode == "offline":
+        ollama_status = await get_ollama_status()
+        configured_model = ollama_status["configured_model"]
+        base_url = ollama_status["base_url"]
+        if not ollama_status["running"]:
+            return {
+                "mode": "offline",
+                "ready": False,
+                "status": "offline",
+                "model": configured_model,
+                "detail": f"Ollama not running at {base_url} (start with ollama serve)",
+            }
+        if not ollama_status["model_installed"]:
+            return {
+                "mode": "offline",
+                "ready": False,
+                "status": "model_missing",
+                "model": configured_model,
+                "detail": f"Ollama running, but '{configured_model}' is not pulled",
+            }
+        return {
+            "mode": "offline",
+            "ready": True,
+            "status": "ready",
+            "model": configured_model,
+            "detail": f"Ollama running • {configured_model} ready",
+        }
+
+    # Online mode (Gemini) — uses models.list() only (zero generation quota cost)
+    configured_model = settings.online_llm_model or "gemini-helium"
+    if not settings.gemini_api_key:
+        return {
+            "mode": "online",
+            "ready": False,
+            "status": "missing_key",
+            "model": configured_model,
+            "detail": "No Gemini API key configured",
+        }
+
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=settings.gemini_api_key)
+        available: List[str] = []
+        pager = await client.aio.models.list()
+        async for m in pager:
+            actions = getattr(m, "supported_actions", None) or []
+            if "generateContent" in actions and getattr(m, "name", None):
+                available.append(m.name.removeprefix("models/"))
+
+        if configured_model in available:
+            return {
+                "mode": "online",
+                "ready": True,
+                "status": "ready",
+                "model": configured_model,
+                "detail": f"Gemini API key valid • {configured_model} ready",
+            }
+        if available:
+            return {
+                "mode": "online",
+                "ready": False,
+                "status": "model_unavailable",
+                "model": configured_model,
+                "detail": f"Gemini API key valid, but '{configured_model}' is not enabled for this key",
+            }
+        return {
+            "mode": "online",
+            "ready": False,
+            "status": "model_unavailable",
+            "model": configured_model,
+            "detail": "Gemini API key valid, but no text generation models are enabled",
+        }
+    except Exception as e:
+        err_lower = str(e).lower()
+        if any(tok in err_lower for tok in ("api key", "invalid", "401", "403", "400")):
+            return {
+                "mode": "online",
+                "ready": False,
+                "status": "invalid_key",
+                "model": configured_model,
+                "detail": "Gemini API key appears invalid or unauthorized",
+            }
+        return {
+            "mode": "online",
+            "ready": False,
+            "status": "unreachable",
+            "model": configured_model,
+            "detail": "Could not reach Gemini API to validate key",
+        }
 
 @api_router.post("/ollama/pull")
 async def pull_ollama_model(req: OllamaPullRequest):

@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect } from "react";
 import { X, CheckCircle, AlertCircle, ArrowRight } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 
@@ -19,10 +19,27 @@ export const ComparisonModal: React.FC<Props> = ({
   multiCrewText,
   question,
 }) => {
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-6 overflow-y-auto">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Benchmark Comparison"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-6 overflow-y-auto"
+    >
       <div className="glass-panel rounded-3xl w-full max-w-6xl max-h-[90vh] flex flex-col overflow-hidden border border-slate-700 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between px-8 py-5 border-b border-slate-800 bg-slate-900/60">

@@ -1,8 +1,10 @@
-import socket
+import asyncio
+import hashlib
 import ipaddress
-from urllib.parse import urlparse
-import httpx
+import socket
 from typing import List, Optional
+from urllib.parse import urljoin, urlparse
+import httpx
 from app.core.config import settings
 from app.models.schemas import EvidenceItem
 
@@ -15,6 +17,15 @@ try:
     import trafilatura
 except ImportError:
     trafilatura = None
+
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+def _make_web_source_id(url: str, fallback_idx: int) -> str:
+    if url:
+        return f"web_{hashlib.sha256(url.encode('utf-8')).hexdigest()[:8]}"
+    return f"web_{fallback_idx}"
+
 
 def is_safe_public_url(url: str) -> bool:
     """Validates that a URL is http/https and does not resolve to private/local/reserved IP addresses (SSRF prevention)."""
@@ -58,22 +69,68 @@ def is_safe_public_url(url: str) -> bool:
     except Exception:
         return False
 
+
+async def is_safe_public_url_async(url: str) -> bool:
+    """Async wrapper around is_safe_public_url to avoid blocking the event loop on DNS resolution."""
+    return await asyncio.to_thread(is_safe_public_url, url)
+
+
+def _ddgs_search_sync(query: str, max_results: int) -> list:
+    with DDGS() as ddgs:
+        return list(ddgs.text(query, max_results=max_results))
+
+
 class WebSearchService:
     @classmethod
     def is_safe_public_url(cls, url: str) -> bool:
         return is_safe_public_url(url)
 
     @classmethod
-    async def verify_url(cls, url: str) -> bool:
-        if not cls.is_safe_public_url(url):
-            return False
+    async def is_safe_public_url_async(cls, url: str) -> bool:
+        return await is_safe_public_url_async(url)
+
+    @classmethod
+    async def _safe_fetch_html(cls, url: str, max_redirects: int = 3) -> Optional[str]:
+        """Fetches HTML safely with manual redirect handling that re-validates every hop against SSRF."""
+        current_url = url
+        try:
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+                for _ in range(max_redirects + 1):
+                    if not await is_safe_public_url_async(current_url):
+                        return None
+                    resp = await client.get(current_url)
+                    if resp.status_code in _REDIRECT_STATUS_CODES:
+                        location = resp.headers.get("location")
+                        if not location:
+                            return None
+                        current_url = urljoin(current_url, location)
+                        continue
+                    if 200 <= resp.status_code < 400:
+                        return resp.text[:200_000]
+                    return None
+        except Exception:
+            return None
+        return None
+
+    @classmethod
+    async def verify_url(cls, url: str, max_redirects: int = 3) -> bool:
+        current_url = url
         try:
             async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
-                resp = await client.head(url)
-                return resp.status_code < 400
+                for _ in range(max_redirects + 1):
+                    if not await is_safe_public_url_async(current_url):
+                        return False
+                    resp = await client.head(current_url)
+                    if resp.status_code in _REDIRECT_STATUS_CODES:
+                        location = resp.headers.get("location")
+                        if not location:
+                            return False
+                        current_url = urljoin(current_url, location)
+                        continue
+                    return resp.status_code < 400
         except Exception:
             return False
-
+        return False
 
     @classmethod
     async def search(cls, query: str, max_results: int = 4) -> List[EvidenceItem]:
@@ -93,25 +150,25 @@ class WebSearchService:
                         "query": query,
                         "search_depth": "basic",
                         "max_results": max_results,
-                        "include_answer": False
-                    }
+                        "include_answer": False,
+                    },
                 )
                 data = res.json()
                 for idx, r in enumerate(data.get("results", [])):
                     url = r.get("url", "")
                     title = r.get("title", "Web Source")
                     content = r.get("content", "")
-                    
+
                     evidence.append(EvidenceItem(
-                        evidence_id=f"web_ev_{idx+1:03d}",
-                        source_id=f"web_{idx+1}",
+                        evidence_id=f"web_ev_{idx + 1:03d}",
+                        source_id=_make_web_source_id(url, idx + 1),
                         source_title=title,
                         source_url=url,
                         locator=f"{title} (Web Source)",
                         passage=content,
                         retrieval_method="web",
                         retrieval_score=0.9,
-                        source_type="external_web"
+                        source_type="external_web",
                     ))
         except Exception:
             pass
@@ -124,35 +181,34 @@ class WebSearchService:
             return evidence
 
         try:
-            with DDGS() as ddgs:
-                results = list(ddgs.text(query, max_results=max_results))
-                
+            results = await asyncio.to_thread(_ddgs_search_sync, query, max_results)
+
             for idx, r in enumerate(results):
                 url = r.get("href", "")
                 title = r.get("title", "Web Source")
                 body = r.get("body", "")
-                
+
                 cleaned_text = body
-                if trafilatura and cls.is_safe_public_url(url):
-                    try:
-                        downloaded = trafilatura.fetch_url(url)
-                        if downloaded:
-                            extracted = trafilatura.extract(downloaded)
+                if trafilatura and url:
+                    html = await cls._safe_fetch_html(url)
+                    if html:
+                        try:
+                            extracted = await asyncio.to_thread(trafilatura.extract, html)
                             if extracted:
                                 cleaned_text = extracted[:1500]
-                    except Exception:
-                        pass
-                
+                        except Exception:
+                            pass
+
                 evidence.append(EvidenceItem(
-                    evidence_id=f"web_ev_{idx+1:03d}",
-                    source_id=f"web_{idx+1}",
+                    evidence_id=f"web_ev_{idx + 1:03d}",
+                    source_id=_make_web_source_id(url, idx + 1),
                     source_title=title,
                     source_url=url,
                     locator=f"{title} (Web Source)",
                     passage=cleaned_text,
                     retrieval_method="web",
                     retrieval_score=0.85,
-                    source_type="external_web"
+                    source_type="external_web",
                 ))
         except Exception:
             pass

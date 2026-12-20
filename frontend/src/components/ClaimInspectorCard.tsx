@@ -1,19 +1,52 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ClaimItem, EvidenceItem } from "@/lib/api";
-import { ShieldCheck, X, Check, Copy, AlertCircle, FileCheck, FileText, MapPin, Quote, Sparkles } from "lucide-react";
+import {
+  ShieldCheck, X, Check, Copy, AlertCircle, FileCheck, FileText, MapPin, Quote, Sparkles,
+  ChevronLeft, ChevronRight
+} from "lucide-react";
 
 interface Props {
   claim: ClaimItem | null;
+  claims?: ClaimItem[];
   evidenceItems?: EvidenceItem[];
+  onSelectClaim?: (claim: ClaimItem) => void;
+  variant?: "docked" | "floating";
   onClose: () => void;
 }
 
-export const ClaimInspectorCard: React.FC<Props> = ({ claim, evidenceItems = [], onClose }) => {
+export const ClaimInspectorCard: React.FC<Props> = ({
+  claim,
+  claims = [],
+  evidenceItems = [],
+  onSelectClaim,
+  variant = "docked",
+  onClose,
+}) => {
   const [copied, setCopied] = useState(false);
 
+  useEffect(() => {
+    if (!claim) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [claim, onClose]);
+
   if (!claim) return null;
+
+  const currentIdx = claims.findIndex((c) => c.claim_id === claim.claim_id);
+  const canStep = claims.length > 1 && Boolean(onSelectClaim) && currentIdx !== -1;
+
+  const handleStep = (delta: number) => {
+    if (!canStep || !onSelectClaim) return;
+    const nextIdx = (currentIdx + delta + claims.length) % claims.length;
+    onSelectClaim(claims[nextIdx]);
+  };
 
   const handleCopy = () => {
     navigator.clipboard.writeText(claim.text);
@@ -54,13 +87,27 @@ export const ClaimInspectorCard: React.FC<Props> = ({ claim, evidenceItems = [],
   const matchedEvidence = evidenceItems.filter(e => 
     claim.evidence_ids.includes(e.evidence_id)
   );
+  const conflictingIds = claim.conflicting_evidence_ids || [];
+  const conflictingEvidence = evidenceItems.filter(e =>
+    conflictingIds.includes(e.evidence_id)
+  );
+
+  const wrapperClass =
+    variant === "docked"
+      ? "w-full animate-in fade-in slide-in-from-left-3 duration-200"
+      : "fixed bottom-4 inset-x-4 z-50 max-w-lg mx-auto animate-in slide-in-from-bottom-5 duration-200";
+
+  const cardClass =
+    variant === "docked"
+      ? "bg-slate-950 border-2 border-slate-700/90 shadow-2xl shadow-black/80 rounded-3xl p-5 space-y-4 text-slate-200 relative max-h-[calc(100vh-6.5rem)] overflow-y-auto"
+      : "bg-slate-950 border-2 border-slate-700/90 shadow-2xl shadow-black rounded-3xl p-5 space-y-4 text-slate-200 relative max-h-[65vh] overflow-y-auto";
 
   return (
-    <div className="fixed bottom-6 right-6 z-50 w-full max-w-lg animate-in slide-in-from-bottom-5 duration-200">
+    <div className={wrapperClass} role="region" aria-label={`Claim inspector for ${claim.claim_id}`}>
       {/* 100% Solid Opaque High-Contrast Card */}
-      <div className="bg-slate-950 border-2 border-slate-700/90 shadow-2xl shadow-black rounded-3xl p-6 space-y-4 text-slate-200 relative max-h-[80vh] overflow-y-auto">
+      <div className={cardClass}>
         {/* Card Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3 flex-wrap">
           <div className="flex items-center gap-2">
             <span className="font-mono font-bold text-xs text-blue-400 bg-blue-500/10 border border-blue-500/20 px-2.5 py-1 rounded-lg">
               {claim.claim_id}
@@ -68,8 +115,34 @@ export const ClaimInspectorCard: React.FC<Props> = ({ claim, evidenceItems = [],
             {statusBadge}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
+            {canStep && (
+              <div className="flex items-center gap-0.5 mr-1 bg-slate-900 border border-slate-800 rounded-lg px-1 py-0.5">
+                <button
+                  type="button"
+                  onClick={() => handleStep(-1)}
+                  title="Previous claim"
+                  aria-label="Previous claim"
+                  className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-all cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span className="text-[10px] font-mono text-slate-400 px-1 select-none">
+                  {currentIdx + 1}/{claims.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleStep(1)}
+                  title="Next claim"
+                  aria-label="Next claim"
+                  className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-all cursor-pointer"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             <button
+              type="button"
               onClick={handleCopy}
               title="Copy claim statement"
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-900 transition-all cursor-pointer"
@@ -77,7 +150,10 @@ export const ClaimInspectorCard: React.FC<Props> = ({ claim, evidenceItems = [],
               {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
             </button>
             <button
+              type="button"
               onClick={onClose}
+              title="Close inspector (Esc)"
+              aria-label="Close claim inspector"
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-900 transition-all cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -143,6 +219,28 @@ export const ClaimInspectorCard: React.FC<Props> = ({ claim, evidenceItems = [],
             </div>
           )}
         </div>
+
+        {/* Conflicting Evidence Warning */}
+        {conflictingIds.length > 0 && (
+          <div className="space-y-2 pt-1">
+            <span className="text-[11px] font-bold text-red-400 uppercase tracking-wider flex items-center gap-1">
+              <AlertCircle className="w-3.5 h-3.5 text-red-400" />
+              <span>Conflicting Evidence Detected ({conflictingIds.length})</span>
+            </span>
+            <div className="space-y-2">
+              {conflictingEvidence.length > 0 ? conflictingEvidence.map((ev) => (
+                <div key={ev.evidence_id} className="p-2.5 rounded-xl bg-red-950/25 border border-red-500/30 text-[11px] text-red-200 space-y-1">
+                  <div className="font-semibold text-red-300">{ev.source_title} ({ev.evidence_id})</div>
+                  {ev.passage && <p className="leading-relaxed">"{ev.passage}"</p>}
+                </div>
+              )) : (
+                <div className="p-2.5 rounded-xl bg-red-950/25 border border-red-500/30 text-[11px] text-red-300 font-mono">
+                  {conflictingIds.join(", ")}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Verification Note & Audit Assessment */}
         <div className="space-y-1 text-xs pt-1">

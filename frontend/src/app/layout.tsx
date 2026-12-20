@@ -21,6 +21,11 @@ export default function RootLayout({
           href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
           rel="stylesheet"
         />
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `if('serviceWorker' in navigator){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){r.unregister();});});}if('caches' in window){caches.keys().then(function(ks){ks.forEach(function(k){caches.delete(k);});});}`,
+          }}
+        />
       </head>
       <body className="bg-[#0b0f19] text-slate-100 min-h-screen flex flex-col">
         {/* Top Navbar */}
@@ -36,7 +41,7 @@ export default function RootLayout({
                     AI Research Desk
                   </span>
                   <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-400 border border-blue-500/20">
-                    v0.1 MVP
+                    v1.0
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 font-medium">Evidence-First RAG & Multi-Crew Workspace</p>
@@ -44,7 +49,10 @@ export default function RootLayout({
             </div>
 
             <div className="flex items-center gap-4">
-              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300">
+              <div
+                className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300"
+                title="Natural Language Inference (NLI) independently audits every extracted claim against source passages for support or contradiction"
+              >
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
                 <span>NLI Claim Verification Active</span>
               </div>

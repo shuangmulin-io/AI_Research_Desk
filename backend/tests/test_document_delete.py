@@ -56,3 +56,44 @@ def test_delete_document_not_found():
     res = client.delete(f"/api/documents/{random_id}")
     assert res.status_code == 404
     assert res.json()["detail"] == "Document not found"
+
+
+@pytest.mark.asyncio
+async def test_delete_document_survives_unlink_error():
+    from pathlib import Path
+    from unittest.mock import patch
+    from app.core.config import settings
+
+    ws_id = str(uuid.uuid4())
+    col_id = str(uuid.uuid4())
+    doc_id = str(uuid.uuid4())
+    filename = "locked_file.txt"
+    physical_file = settings.uploads_dir / f"{doc_id}_{filename}"
+    physical_file.write_text("locked content", encoding="utf-8")
+
+    async with AsyncSessionLocal() as session:
+        ws = WorkspaceEntity(id=ws_id, name="Test WS Lock")
+        col = CollectionEntity(id=col_id, workspace_id=ws_id, name="Test Col Lock")
+        doc = DocumentEntity(
+            id=doc_id,
+            collection_id=col_id,
+            filename=filename,
+            content_hash=f"hash_{doc_id}",
+            word_count=2,
+            chunk_count=0
+        )
+        session.add_all([ws, col, doc])
+        await session.commit()
+
+    with patch.object(Path, "unlink", side_effect=PermissionError("File in use")):
+        res = client.delete(f"/api/documents/{doc_id}")
+
+    assert res.status_code == 200
+    assert res.json()["deleted_document_id"] == doc_id
+
+    async with AsyncSessionLocal() as session:
+        doc_check = await session.execute(select(DocumentEntity).where(DocumentEntity.id == doc_id))
+        assert doc_check.scalar_one_or_none() is None
+
+    if physical_file.exists():
+        physical_file.unlink()

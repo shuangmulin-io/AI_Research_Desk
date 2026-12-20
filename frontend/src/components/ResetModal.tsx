@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { X, Trash2, RefreshCw, AlertTriangle, Check, Layers, MessageSquare } from "lucide-react";
-import { API_BASE_URL } from "@/lib/api";
+import { api } from "@/lib/api";
 
 interface Props {
   isOpen: boolean;
@@ -19,34 +19,47 @@ export const ResetModal: React.FC<Props> = ({
 }) => {
   const [isWiping, setIsWiping] = useState(false);
   const [wipedSuccess, setWipedSuccess] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
   const handleFullReset = async () => {
     setIsWiping(true);
+    setResetError(null);
     try {
-      const res = await fetch(`${API_BASE_URL}/reset-data`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ confirm_phrase: "CONFIRM_PERMANENT_RESET" }),
-      });
-      if (res.ok) {
-        setWipedSuccess(true);
-        setTimeout(() => {
-          setWipedSuccess(false);
-          onFullResetComplete();
-          onClose();
-        }, 500);
-      }
-    } catch (e) {
-      console.error("Failed to reset database", e);
+      await api.resetData("CONFIRM_PERMANENT_RESET");
+      setWipedSuccess(true);
+      setTimeout(() => {
+        setWipedSuccess(false);
+        onFullResetComplete();
+        onClose();
+      }, 500);
+    } catch (e: any) {
+      setResetError(e.message || "Failed to reset workspace data.");
     } finally {
       setIsWiping(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Reset Workspace"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-6"
+    >
       <div className="glass-panel rounded-3xl w-full max-w-lg overflow-hidden border border-slate-700 shadow-2xl space-y-6 p-8">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 pb-4">
@@ -123,6 +136,14 @@ export const ResetModal: React.FC<Props> = ({
             </p>
           </div>
         </div>
+
+        {/* Reset Error Alert */}
+        {resetError && (
+          <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-300 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{resetError}</span>
+          </div>
+        )}
 
         {/* Footer */}
         <div className="flex items-center justify-end pt-3 border-t border-slate-800">

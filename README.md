@@ -28,11 +28,11 @@ cp .env.example .env
 - **For Online Mode (Default)**:
   Add your `GEMINI_API_KEY=your_key_here` in `.env`.
 - **For 100% Offline Mode**:
-  Set `APP_MODE=offline` in `.env`. Ensure Ollama is running (`ollama run qwen2.5:7b`).
+  Set `APP_MODE=offline` in `.env`. Ensure Ollama is running (`ollama run qwen3.5:latest`).
 
 #### Launch Backend Server:
 ```bash
-python -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 ---

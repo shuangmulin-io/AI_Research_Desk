@@ -14,10 +14,37 @@ export interface Collection {
   description: string;
 }
 
+export type ResearchMode = "brief" | "detailed" | "comparison" | "answer_only";
+
+export interface ProviderStatus {
+  mode: "online" | "offline";
+  ready: boolean;
+  status:
+    | "ready"
+    | "missing_key"
+    | "invalid_key"
+    | "model_unavailable"
+    | "unreachable"
+    | "model_missing"
+    | "offline";
+  model: string;
+  detail: string;
+}
+
+export interface SavedRunSummary {
+  id: string;
+  collection_id: string;
+  question: string;
+  status: string;
+  created_at: string;
+  metrics?: Partial<RunMetrics>;
+}
+
 export interface DocumentItem {
   id: string;
   filename: string;
   title?: string;
+  url?: string;
   word_count: number;
   chunk_count: number;
   created_at: string;
@@ -32,6 +59,7 @@ export interface ClaimItem {
   support_status: "supported" | "partially_supported" | "contradicted" | "unsupported";
   confidence: number;
   verification_notes: string;
+  conflicting_evidence_ids?: string[];
 }
 
 export interface EvidenceItem {
@@ -84,10 +112,30 @@ export interface FinalReport {
 
 
 
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let message = `Request failed (HTTP ${res.status})`;
+    try {
+      const err = await res.json();
+      message = err.detail || err.message || message;
+    } catch {
+      // keep default HTTP status message
+    }
+    throw new Error(message);
+  }
+  return res.json();
+}
+
 export const api = {
   async getHealth() {
-    const res = await fetch(`${API_BASE_URL}/health?_t=${Date.now()}`, { cache: "no-store" });
-    return res.json();
+    return fetchJson<any>(`${API_BASE_URL}/health?_t=${Date.now()}`, { cache: "no-store" });
+  },
+
+  async getProviderStatus(): Promise<ProviderStatus> {
+    return fetchJson<ProviderStatus>(`${API_BASE_URL}/provider/status?_t=${Date.now()}`, {
+      cache: "no-store",
+    });
   },
 
   async getSettings(): Promise<{
@@ -97,53 +145,48 @@ export const api = {
     local_llm_model: string;
     online_llm_model: string;
   }> {
-    const res = await fetch(`${API_BASE_URL}/settings?_t=${Date.now()}`, { cache: "no-store" });
-    return res.json();
+    return fetchJson(`${API_BASE_URL}/settings?_t=${Date.now()}`, { cache: "no-store" });
   },
 
   async updateSettings(settings: {
-    app_mode: "online" | "offline";
+    app_mode?: "online" | "offline";
     gemini_api_key?: string;
     tavily_api_key?: string;
     local_llm_model?: string;
+    online_llm_model?: string;
   }): Promise<any> {
-    const res = await fetch(`${API_BASE_URL}/settings`, {
+    return fetchJson(`${API_BASE_URL}/settings`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(settings),
     });
-    return res.json();
   },
 
   async getWorkspaces(): Promise<Workspace[]> {
-    const res = await fetch(`${API_BASE_URL}/workspaces?_t=${Date.now()}`, { cache: "no-store" });
-    return res.json();
+    return fetchJson(`${API_BASE_URL}/workspaces?_t=${Date.now()}`, { cache: "no-store" });
   },
 
   async createWorkspace(name: string, description: string = ""): Promise<Workspace> {
-    const res = await fetch(`${API_BASE_URL}/workspaces`, {
+    return fetchJson(`${API_BASE_URL}/workspaces`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, description }),
     });
-    return res.json();
   },
 
   async getCollections(workspaceId?: string): Promise<Collection[]> {
     const url = workspaceId
       ? `${API_BASE_URL}/collections?workspace_id=${workspaceId}&_t=${Date.now()}`
       : `${API_BASE_URL}/collections?_t=${Date.now()}`;
-    const res = await fetch(url, { cache: "no-store" });
-    return res.json();
+    return fetchJson(url, { cache: "no-store" });
   },
 
   async createCollection(workspaceId: string, name: string, description: string = ""): Promise<Collection> {
-    const res = await fetch(`${API_BASE_URL}/collections`, {
+    return fetchJson(`${API_BASE_URL}/collections`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ workspace_id: workspaceId, name, description }),
     });
-    return res.json();
   },
 
   async uploadDocument(collectionId: string, file: File): Promise<DocumentItem> {
@@ -154,47 +197,66 @@ export const api = {
       body: formData,
     });
     if (!res.ok) {
-      const err = await res.json();
+      const err = await res.json().catch(() => ({ detail: "Upload failed" }));
       throw new Error(err.detail || "Upload failed");
     }
     return res.json();
   },
 
   async getDocuments(collectionId: string): Promise<DocumentItem[]> {
-    const res = await fetch(`${API_BASE_URL}/collections/${collectionId}/documents?_t=${Date.now()}`, { cache: "no-store" });
-    return res.json();
+    return fetchJson(`${API_BASE_URL}/collections/${collectionId}/documents?_t=${Date.now()}`, { cache: "no-store" });
   },
 
   async deleteDocument(documentId: string): Promise<{ status: string; deleted_document_id: string }> {
-    const res = await fetch(`${API_BASE_URL}/documents/${documentId}`, {
+    return fetchJson(`${API_BASE_URL}/documents/${documentId}`, {
       method: "DELETE",
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: "Failed to delete document" }));
-      throw new Error(err.detail || "Failed to delete document");
-    }
-    return res.json();
   },
 
   async startResearchRun(params: {
     collection_id: string;
     question: string;
+    mode?: ResearchMode;
     enable_web_search?: boolean;
     compare_with_single_agent?: boolean;
     follow_up_previous_run_id?: string;
     conversation_history?: Array<{ question: string; summary: string }>;
   }): Promise<{ run_id: string }> {
-    const res = await fetch(`${API_BASE_URL}/research/run`, {
+    return fetchJson(`${API_BASE_URL}/research/run`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(params),
     });
-    return res.json();
+  },
+
+  async cancelRun(runId: string): Promise<{ status: string; run_id: string }> {
+    return fetchJson(`${API_BASE_URL}/research/runs/${runId}/cancel`, {
+      method: "POST",
+    });
+  },
+
+  async getCollectionRuns(collectionId: string): Promise<SavedRunSummary[]> {
+    return fetchJson(`${API_BASE_URL}/collections/${collectionId}/runs?_t=${Date.now()}`, {
+      cache: "no-store",
+    });
+  },
+
+  async deleteRun(runId: string): Promise<{ status: string; deleted_run_id: string }> {
+    return fetchJson(`${API_BASE_URL}/research/runs/${runId}`, {
+      method: "DELETE",
+    });
+  },
+
+  async ingestUrl(collectionId: string, url: string): Promise<DocumentItem> {
+    return fetchJson(`${API_BASE_URL}/collections/${collectionId}/ingest-url`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    });
   },
 
   async getRunReport(runId: string): Promise<FinalReport> {
-    const res = await fetch(`${API_BASE_URL}/research/runs/${runId}?_t=${Date.now()}`, { cache: "no-store" });
-    return res.json();
+    return fetchJson(`${API_BASE_URL}/research/runs/${runId}?_t=${Date.now()}`, { cache: "no-store" });
   },
 
   async getOllamaStatus(): Promise<{
@@ -204,8 +266,7 @@ export const api = {
     configured_model: string;
     model_installed: boolean;
   }> {
-    const res = await fetch(`${API_BASE_URL}/ollama/status?_t=${Date.now()}`, { cache: "no-store" });
-    return res.json();
+    return fetchJson(`${API_BASE_URL}/ollama/status?_t=${Date.now()}`, { cache: "no-store" });
   },
 
   async pullOllamaModel(model_name: string): Promise<{
@@ -214,11 +275,23 @@ export const api = {
     message?: string;
     detail?: string;
   }> {
-    const res = await fetch(`${API_BASE_URL}/ollama/pull`, {
+    return fetchJson(`${API_BASE_URL}/ollama/pull`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model_name }),
     });
-    return res.json();
+  },
+
+  async resetData(confirm_phrase: string): Promise<{
+    status: string;
+    message: string;
+    workspace_id: string;
+    collection_id: string;
+  }> {
+    return fetchJson(`${API_BASE_URL}/reset-data`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm_phrase }),
+    });
   }
 };

@@ -34,18 +34,39 @@ class EvidencePacket(BaseModel):
 # 3. Claim Ledger Schemas (PRD §11 & §8.4)
 SupportStatus = Literal["supported", "partially_supported", "contradicted", "unsupported"]
 
+class CandidateClaim(BaseModel):
+    claim_id: str = Field(..., description="Sequential ID e.g. clm_001, clm_002, clm_003")
+    text: str = Field(..., description="One atomic, specific factual claim naming concrete entities, numbers, or rules")
+    claim_type: str = Field(default="source_fact", description="source_fact, synthesis_inference, or comparison")
+    evidence_ids: List[str] = Field(default_factory=list, description="Exact evidence_passage id(s) supporting this claim")
+
+class CandidateClaimList(BaseModel):
+    claims: List[CandidateClaim] = Field(
+        default_factory=list,
+        description="List of 6 to 15 atomic, distinct candidate factual claims covering every key fact, number, policy, SLA, date, limit, and conflict in the evidence.",
+    )
+
 class ClaimItem(BaseModel):
-    claim_id: str
-    text: str
+    claim_id: str = Field(..., description="Exact claim_id from the candidate claim being audited")
+    text: str = Field(..., description="Claim statement text")
     claim_type: str = "source_fact"  # source_fact, synthesis_inference, comparison
-    evidence_ids: List[str] = Field(default_factory=list)
+    evidence_ids: List[str] = Field(default_factory=list, description="Valid supporting evidence_passage id(s)")
     support_status: SupportStatus = "supported"
-    confidence: float = 1.0
-    verification_notes: str = ""
-    conflicting_evidence_ids: List[str] = Field(default_factory=list)
+    confidence: float = Field(default=1.0, description="Confidence score between 0.0 and 1.0")
+    verification_notes: str = Field(
+        default="",
+        description="Required concise 1-sentence audit justification explaining how the evidence supports, partially supports, contradicts, or fails to support this claim.",
+    )
+    conflicting_evidence_ids: List[str] = Field(
+        default_factory=list,
+        description="Evidence IDs that directly contradict or supersede this claim, if any.",
+    )
 
 class ClaimLedger(BaseModel):
-    claims: List[ClaimItem] = Field(default_factory=list)
+    claims: List[ClaimItem] = Field(
+        default_factory=list,
+        description="Complete audited list containing one verified ClaimItem for every input candidate claim (never drop or collapse claims).",
+    )
 
 # 4. Metrics & Source Provenance
 class RunMetrics(BaseModel):
@@ -54,7 +75,7 @@ class RunMetrics(BaseModel):
     output_tokens: int = 0
     estimated_cost_usd: float = 0.0
     estimated_cost_saved_usd: float = 0.0
-    model_used: str = "gemini-flash-lite-latest"
+    model_used: str = "gemini-helium"
     execution_mode: Literal["online", "offline"] = "online"
 
 class SourceSummary(BaseModel):

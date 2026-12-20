@@ -2,6 +2,7 @@
 
 import React, { useMemo } from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { ClaimItem } from "@/lib/api";
 import { ShieldCheck, BookOpen } from "lucide-react";
 
@@ -110,18 +111,24 @@ export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim 
     });
   };
 
-  // Process text nodes inside React component trees safely
+  // Recursively process text nodes inside React component trees (including bold/italic/links)
   const processChildren = (children: React.ReactNode): React.ReactNode => {
     if (typeof children === "string") {
       return renderFormattedText(children);
     }
     if (Array.isArray(children)) {
-      return children.map((child, i) => {
-        if (typeof child === "string") {
-          return <React.Fragment key={i}>{renderFormattedText(child)}</React.Fragment>;
-        }
-        return child;
-      });
+      return children.map((child, i) => (
+        <React.Fragment key={i}>{processChildren(child)}</React.Fragment>
+      ));
+    }
+    if (React.isValidElement(children)) {
+      if (children.type === "button" || children.type === "code" || children.type === "pre") {
+        return children;
+      }
+      const props = children.props as { children?: React.ReactNode };
+      if (props && props.children !== undefined) {
+        return React.cloneElement(children, undefined, processChildren(props.children));
+      }
     }
     return children;
   };
@@ -129,6 +136,7 @@ export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim 
   return (
     <div className="space-y-6 text-slate-200 text-sm leading-relaxed">
       <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
         components={{
           h1: ({ children }) => (
             <div className="border-b border-slate-700/80 pb-3 mb-6 pt-2">
@@ -154,25 +162,25 @@ export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim 
             <p className="mb-4 text-slate-300 leading-relaxed">{processChildren(children)}</p>
           ),
           ul: ({ children }) => (
-            <ul className="space-y-2.5 my-4 pl-2 list-none">{children}</ul>
+            <ul className="space-y-2 my-4 pl-5 list-disc marker:text-blue-400 text-slate-300">{children}</ul>
           ),
           ol: ({ children }) => (
-            <ol className="space-y-2.5 my-4 pl-5 list-decimal text-slate-300">{children}</ol>
+            <ol className="space-y-2 my-4 pl-5 list-decimal marker:text-blue-400 marker:font-mono text-slate-300">{children}</ol>
           ),
           li: ({ children }) => (
-            <li className="flex items-start gap-2.5 text-slate-300">
-              <span className="w-1.5 h-1.5 rounded-full bg-blue-400 mt-2 shrink-0 shadow-sm shadow-blue-400/50" />
-              <div className="flex-1">{processChildren(children)}</div>
-            </li>
+            <li className="leading-relaxed pl-1">{processChildren(children)}</li>
           ),
           strong: ({ children }) => (
             <strong className="font-bold text-white bg-slate-800/40 px-1 py-0.5 rounded text-[13px]">
-              {children}
+              {processChildren(children)}
             </strong>
+          ),
+          em: ({ children }) => (
+            <em className="italic text-slate-200">{processChildren(children)}</em>
           ),
           blockquote: ({ children }) => (
             <blockquote className="border-l-4 border-indigo-500 bg-indigo-950/20 px-4 py-3 rounded-r-xl my-4 italic text-slate-300 text-xs">
-              {children}
+              {processChildren(children)}
             </blockquote>
           ),
           table: ({ children }) => (
@@ -184,7 +192,7 @@ export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim 
           ),
           th: ({ children }) => (
             <th className="px-4 py-3 bg-slate-800/80 font-bold text-slate-200 text-left uppercase tracking-wider text-[11px]">
-              {children}
+              {processChildren(children)}
             </th>
           ),
           td: ({ children }) => (
@@ -192,6 +200,18 @@ export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim 
               {processChildren(children)}
             </td>
           ),
+          code: ({ className, children }) => {
+            const raw = typeof children === "string" ? children.trim() : "";
+            const isBlock = Boolean(className && className.includes("language-"));
+            if (!isBlock && /^\[[^\]]*(?:clm|CLM)[-_]?\d+[^\]]*\]$/i.test(raw)) {
+              return <>{renderFormattedText(raw)}</>;
+            }
+            return (
+              <code className={className || "px-1.5 py-0.5 rounded bg-slate-800/80 text-blue-200 font-mono text-[12px]"}>
+                {children}
+              </code>
+            );
+          },
         }}
       >
         {markdown}

@@ -21,7 +21,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.1.0",
+    version="1.0.0",
     description="Evidence-first RAG and Multi-Agent Research Workspace",
     lifespan=lifespan
 )
