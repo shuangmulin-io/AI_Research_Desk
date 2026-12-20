@@ -10,6 +10,7 @@ import uvicorn
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app.core.database import init_db
 from app.core.config import settings
 from app.api.router import api_router
@@ -28,6 +29,15 @@ app = FastAPI(
 
 import os
 
+allowed_hosts = ["127.0.0.1", "localhost"]
+custom_hosts = os.getenv("ALLOWED_HOSTS", "")
+if custom_hosts:
+    allowed_hosts.extend([h.strip() for h in custom_hosts.split(",") if h.strip()])
+if "pytest" in sys.modules:
+    allowed_hosts.append("testserver")
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
+
 allowed_origins = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
@@ -40,8 +50,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "Accept", "Cache-Control"],
 )
 
 app.include_router(api_router, prefix="/api")

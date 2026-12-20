@@ -52,15 +52,15 @@ if not exist node_modules (
 )
 
 :: 6. Port conflict protection: close stale instances on ports 8000 or 3000 independently
-netstat -aon | findstr ":8000" | findstr "LISTENING" >nul 2>&1
+netstat -aon | findstr /R /C:":8000 .*LISTENING" >nul 2>&1
 if %errorlevel% equ 0 (
     echo [*] Clearing active port 8000 instance...
-    for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":8000" ^| findstr "LISTENING"') do taskkill /f /pid %%a >nul 2>&1
+    for /f "tokens=5" %%a in ('netstat -aon ^| findstr /R /C:":8000 .*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
 )
-netstat -aon | findstr ":3000" | findstr "LISTENING" >nul 2>&1
+netstat -aon | findstr /R /C:":3000 .*LISTENING" >nul 2>&1
 if %errorlevel% equ 0 (
     echo [*] Clearing active port 3000 instance...
-    for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":3000" ^| findstr "LISTENING"') do taskkill /f /pid %%a >nul 2>&1
+    for /f "tokens=5" %%a in ('netstat -aon ^| findstr /R /C:":3000 .*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
 )
 ping 127.0.0.1 -n 2 >nul
 
@@ -68,9 +68,9 @@ ping 127.0.0.1 -n 2 >nul
 echo [1/2] Starting Backend Engine on port 8000...
 start "AI Research Desk - Backend (FastAPI)" /D "%ROOT_DIR%backend" cmd /k venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 
-:: 8. Launch Frontend in a dedicated window
+:: 8. Launch Frontend in a dedicated window (bound to loopback)
 echo [2/2] Starting Frontend Workspace on port 3000...
-start "AI Research Desk - Frontend (Next.js)" /D "%ROOT_DIR%frontend" cmd /k npm run dev
+start "AI Research Desk - Frontend (Next.js)" /D "%ROOT_DIR%frontend" cmd /k npm run dev -- -H 127.0.0.1
 
 :: 9. Smart readiness probe: wait until Next.js compiles and responds before opening browser
 echo.

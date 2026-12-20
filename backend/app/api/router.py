@@ -4,6 +4,8 @@ import logging
 import re
 import asyncio
 import httpx
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional
 from pydantic import BaseModel
@@ -139,7 +141,9 @@ async def upload_document(
     saved_path.write_bytes(content)
 
     try:
-        chunks, word_count = DocumentIngestionService.parse_and_chunk(saved_path, safe_filename)
+        chunks, word_count = await asyncio.to_thread(
+            DocumentIngestionService.parse_and_chunk, saved_path, safe_filename
+        )
 
         chunk_texts = [c.text for c in chunks]
         embeddings = await EmbeddingService.get_embeddings_batch_async(
@@ -179,6 +183,14 @@ async def upload_document(
             db.add(chunk_entity)
 
         await db.commit()
+    except (ValueError, zipfile.BadZipFile, ET.ParseError) as parse_err:
+        await db.rollback()
+        try:
+            saved_path.unlink(missing_ok=True)
+        except Exception as cleanup_err:
+            logger.warning("Failed to remove orphan upload %s: %s", saved_path, cleanup_err)
+        logger.warning("Rejected invalid document upload %s: %s", safe_filename, parse_err)
+        raise HTTPException(status_code=400, detail="Invalid or unsupported document structure.")
     except Exception:
         await db.rollback()
         try:
@@ -767,7 +779,7 @@ async def get_ollama_status():
     base_url = settings.ollama_base_url.rstrip("/")
     configured_model = settings.local_llm_model.strip()
     try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
+        async with httpx.AsyncClient(timeout=2.5, trust_env=False) as client:
             resp = await client.get(f"{base_url}/api/tags")
             if resp.status_code == 200:
                 data = resp.json()
@@ -909,7 +921,7 @@ async def pull_ollama_model(req: OllamaPullRequest):
 
     base_url = settings.ollama_base_url.rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
+        async with httpx.AsyncClient(timeout=180.0, trust_env=False) as client:
             resp = await client.post(
                 f"{base_url}/api/pull",
                 json={"name": model_name, "stream": False}

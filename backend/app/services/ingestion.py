@@ -12,6 +12,11 @@ except ImportError:
     fitz = None
 
 _DOCX_NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+MAX_PDF_PAGES = 500
+MAX_DOCX_ENTRIES = 500
+MAX_DOCX_XML_BYTES = 20 * 1024 * 1024  # 20 MB uncompressed cap
+MAX_DOCX_COMPRESSION_RATIO = 100
+MAX_UNIT_CHARS = 2500
 
 
 class ParsedChunk:
@@ -50,103 +55,103 @@ class DocumentIngestionService:
             text = file_path.read_text(encoding="utf-8", errors="ignore")
             return cls._chunk_plain_text(text, filename, "Page 1")
 
-        doc = fitz.open(file_path)
-        for page_num in range(len(doc)):
-            page = doc[page_num]
-            page_dict = page.get_text("dict")
-            blocks = page_dict.get("blocks", []) if isinstance(page_dict, dict) else []
+        with fitz.open(file_path) as doc:
+            page_limit = min(len(doc), MAX_PDF_PAGES)
+            for page_num in range(page_limit):
+                page = doc[page_num]
+                page_dict = page.get_text("dict")
+                blocks = page_dict.get("blocks", []) if isinstance(page_dict, dict) else []
 
-            # Gather span font sizes to determine typical body text size on this page
-            font_sizes: List[float] = []
-            for block in blocks:
-                if block.get("type") != 0:
-                    continue
-                for line in block.get("lines", []):
-                    for span in line.get("spans", []):
-                        txt = (span.get("text") or "").strip()
-                        if txt:
-                            font_sizes.append(float(span.get("size", 11.0)))
-
-            body_size = statistics.median(font_sizes) if font_sizes else 11.0
-
-            # Group text into (heading, paragraphs) segments on this page
-            segments: List[Tuple[Optional[str], List[str]]] = []
-            active_heading = current_heading
-            active_paragraphs: List[str] = []
-
-            for block in blocks:
-                if block.get("type") != 0:
-                    continue
-                para_lines: List[str] = []
-                for line in block.get("lines", []):
-                    spans = line.get("spans", [])
-                    line_text = "".join(span.get("text", "") for span in spans).strip()
-                    if not line_text:
+                # Gather span font sizes to determine typical body text size on this page
+                font_sizes: List[float] = []
+                for block in blocks:
+                    if block.get("type") != 0:
                         continue
-                    max_size = max((float(span.get("size", 0.0)) for span in spans), default=0.0)
-                    is_bold = any(bool(span.get("flags", 0) & 16) for span in spans)
-                    word_count_line = len(line_text.split())
-                    looks_like_heading = (
-                        len(line_text) <= 120
-                        and word_count_line <= 14
-                        and not line_text.endswith(".")
-                        and (
-                            max_size >= body_size * 1.18
-                            or (is_bold and max_size >= body_size * 1.05 and len(line_text) <= 80)
+                    for line in block.get("lines", []):
+                        for span in line.get("spans", []):
+                            txt = (span.get("text") or "").strip()
+                            if txt:
+                                font_sizes.append(float(span.get("size", 11.0)))
+
+                body_size = statistics.median(font_sizes) if font_sizes else 11.0
+
+                # Group text into (heading, paragraphs) segments on this page
+                segments: List[Tuple[Optional[str], List[str]]] = []
+                active_heading = current_heading
+                active_paragraphs: List[str] = []
+
+                for block in blocks:
+                    if block.get("type") != 0:
+                        continue
+                    para_lines: List[str] = []
+                    for line in block.get("lines", []):
+                        spans = line.get("spans", [])
+                        line_text = "".join(span.get("text", "") for span in spans).strip()
+                        if not line_text:
+                            continue
+                        max_size = max((float(span.get("size", 0.0)) for span in spans), default=0.0)
+                        is_bold = any(bool(span.get("flags", 0) & 16) for span in spans)
+                        word_count_line = len(line_text.split())
+                        looks_like_heading = (
+                            len(line_text) <= 120
+                            and word_count_line <= 14
+                            and not line_text.endswith(".")
+                            and (
+                                max_size >= body_size * 1.18
+                                or (is_bold and max_size >= body_size * 1.05 and len(line_text) <= 80)
+                            )
                         )
+                        if looks_like_heading:
+                            if para_lines:
+                                active_paragraphs.append(" ".join(para_lines))
+                                para_lines = []
+                            if active_paragraphs:
+                                segments.append((active_heading, active_paragraphs))
+                                active_paragraphs = []
+                            active_heading = line_text
+                            current_heading = line_text
+                        else:
+                            para_lines.append(line_text)
+
+                    if para_lines:
+                        active_paragraphs.append(" ".join(para_lines))
+
+                if active_paragraphs:
+                    segments.append((active_heading, active_paragraphs))
+
+                # Fallback if structured dict returned nothing useful
+                if not segments:
+                    page_text = page.get_text("text").strip()
+                    if not page_text:
+                        continue
+                    raw_paras = [p.strip() for p in re.split(r"\n\s*\n", page_text) if p.strip()]
+                    if not raw_paras:
+                        raw_paras = [page_text]
+                    segments = [(current_heading, raw_paras)]
+
+                for seg_heading, seg_paras in segments:
+                    seg_text_words = sum(len(p.split()) for p in seg_paras)
+                    total_words += seg_text_words
+                    locator = (
+                        f"{filename} (Page {page_num + 1} > {seg_heading})"
+                        if seg_heading
+                        else f"{filename} (Page {page_num + 1})"
                     )
-                    if looks_like_heading:
-                        if para_lines:
-                            active_paragraphs.append(" ".join(para_lines))
-                            para_lines = []
-                        if active_paragraphs:
-                            segments.append((active_heading, active_paragraphs))
-                            active_paragraphs = []
-                        active_heading = line_text
-                        current_heading = line_text
-                    else:
-                        para_lines.append(line_text)
-
-                if para_lines:
-                    active_paragraphs.append(" ".join(para_lines))
-
-            if active_paragraphs:
-                segments.append((active_heading, active_paragraphs))
-
-            # Fallback if structured dict returned nothing useful
-            if not segments:
-                page_text = page.get_text("text").strip()
-                if not page_text:
-                    continue
-                raw_paras = [p.strip() for p in re.split(r"\n\s*\n", page_text) if p.strip()]
-                if not raw_paras:
-                    raw_paras = [page_text]
-                segments = [(current_heading, raw_paras)]
-
-            for seg_heading, seg_paras in segments:
-                seg_text_words = sum(len(p.split()) for p in seg_paras)
-                total_words += seg_text_words
-                locator = (
-                    f"{filename} (Page {page_num + 1} > {seg_heading})"
-                    if seg_heading
-                    else f"{filename} (Page {page_num + 1})"
-                )
-                for chunk_str in cls._chunk_paragraphs(seg_paras, max_words=350, overlap_words=50):
-                    chunks.append(
-                        ParsedChunk(
-                            text=chunk_str,
-                            locator=locator,
-                            chunk_index=chunk_idx,
-                            metadata={
-                                "page": page_num + 1,
-                                "heading": seg_heading,
-                                "filename": filename,
-                            },
+                    for chunk_str in cls._chunk_paragraphs(seg_paras, max_words=350, overlap_words=50):
+                        chunks.append(
+                            ParsedChunk(
+                                text=chunk_str,
+                                locator=locator,
+                                chunk_index=chunk_idx,
+                                metadata={
+                                    "page": page_num + 1,
+                                    "heading": seg_heading,
+                                    "filename": filename,
+                                },
+                            )
                         )
-                    )
-                    chunk_idx += 1
+                        chunk_idx += 1
 
-        doc.close()
         return chunks, total_words
 
     @classmethod
@@ -157,9 +162,24 @@ class DocumentIngestionService:
         total_words = 0
 
         with zipfile.ZipFile(file_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_DOCX_ENTRIES:
+                raise ValueError("DOCX archive contains too many entries.")
             if "word/document.xml" not in zf.namelist():
                 return [], 0
-            xml_bytes = zf.read("word/document.xml")
+            info = zf.getinfo("word/document.xml")
+            if info.file_size > MAX_DOCX_XML_BYTES:
+                raise ValueError("DOCX document.xml exceeds uncompressed size limit.")
+            if info.file_size > max(info.compress_size, 1) * MAX_DOCX_COMPRESSION_RATIO:
+                raise ValueError("DOCX document.xml exceeds safe compression ratio.")
+            with zf.open(info, "r") as fh:
+                xml_bytes = fh.read(MAX_DOCX_XML_BYTES + 1)
+            if len(xml_bytes) > MAX_DOCX_XML_BYTES:
+                raise ValueError("DOCX document.xml exceeded decompressed byte limit.")
+
+        upper_head = xml_bytes[:65536].upper()
+        if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
+            raise ValueError("DOCX XML contains disallowed DTD or ENTITY declaration.")
 
         root = ET.fromstring(xml_bytes)
         for p in root.findall(".//w:body/w:p", _DOCX_NS):
@@ -295,7 +315,12 @@ class DocumentIngestionService:
             para = para.strip()
             if not para:
                 continue
-            if len(para.split()) <= max_words:
+            if len(para) > MAX_UNIT_CHARS and " " not in para[:MAX_UNIT_CHARS]:
+                units.extend(
+                    para[i : i + MAX_UNIT_CHARS]
+                    for i in range(0, len(para), MAX_UNIT_CHARS)
+                )
+            elif len(para.split()) <= max_words:
                 units.append(para)
             else:
                 sentences = re.split(r"(?<=[.!?])\s+", para)
@@ -303,7 +328,12 @@ class DocumentIngestionService:
                     sent = sent.strip()
                     if not sent:
                         continue
-                    if len(sent.split()) <= max_words:
+                    if len(sent) > MAX_UNIT_CHARS and " " not in sent[:MAX_UNIT_CHARS]:
+                        units.extend(
+                            sent[i : i + MAX_UNIT_CHARS]
+                            for i in range(0, len(sent), MAX_UNIT_CHARS)
+                        )
+                    elif len(sent.split()) <= max_words:
                         units.append(sent)
                     else:
                         units.extend(

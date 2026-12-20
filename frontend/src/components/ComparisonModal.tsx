@@ -71,7 +71,30 @@ export const ComparisonModal: React.FC<Props> = ({
               </span>
             </div>
             <div className="prose prose-invert prose-sm text-slate-300 overflow-y-auto pr-2 leading-relaxed">
-              <ReactMarkdown>{singleAgentText || "No single-agent comparison baseline recorded."}</ReactMarkdown>
+              <ReactMarkdown
+                disallowedElements={["img"]}
+                unwrapDisallowed
+                urlTransform={(url) => {
+                  try {
+                    const parsed = new URL(url, typeof window !== "undefined" ? window.location.origin : "http://localhost");
+                    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : "";
+                  } catch {
+                    return "";
+                  }
+                }}
+                components={{
+                  a: ({ href, children }) =>
+                    href ? (
+                      <a href={href} target="_blank" rel="noopener noreferrer nofollow" className="text-blue-400 hover:text-blue-300 underline">
+                        {children}
+                      </a>
+                    ) : (
+                      <span>{children}</span>
+                    ),
+                }}
+              >
+                {singleAgentText || "No single-agent comparison baseline recorded."}
+              </ReactMarkdown>
             </div>
           </div>
 
@@ -87,7 +110,30 @@ export const ComparisonModal: React.FC<Props> = ({
               </span>
             </div>
             <div className="prose prose-invert prose-sm text-slate-300 overflow-y-auto pr-2 leading-relaxed">
-              <ReactMarkdown>{multiCrewText}</ReactMarkdown>
+              <ReactMarkdown
+                disallowedElements={["img"]}
+                unwrapDisallowed
+                urlTransform={(url) => {
+                  try {
+                    const parsed = new URL(url, typeof window !== "undefined" ? window.location.origin : "http://localhost");
+                    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : "";
+                  } catch {
+                    return "";
+                  }
+                }}
+                components={{
+                  a: ({ href, children }) =>
+                    href ? (
+                      <a href={href} target="_blank" rel="noopener noreferrer nofollow" className="text-blue-400 hover:text-blue-300 underline">
+                        {children}
+                      </a>
+                    ) : (
+                      <span>{children}</span>
+                    ),
+                }}
+              >
+                {multiCrewText}
+              </ReactMarkdown>
             </div>
           </div>
         </div>

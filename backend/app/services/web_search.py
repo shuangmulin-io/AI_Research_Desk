@@ -19,6 +19,9 @@ except ImportError:
     trafilatura = None
 
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_ALLOWED_FETCH_PORTS = frozenset({None, 80, 443})
+_ALLOWED_HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
+_MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MB cap on streamed external HTML responses
 
 
 def _make_web_source_id(url: str, fallback_idx: int) -> str:
@@ -32,6 +35,9 @@ def is_safe_public_url(url: str) -> bool:
     try:
         parsed = urlparse(url)
         if parsed.scheme.lower() not in ("http", "https"):
+            return False
+
+        if parsed.port not in _ALLOWED_FETCH_PORTS:
             return False
 
         hostname = parsed.hostname
@@ -54,9 +60,12 @@ def is_safe_public_url(url: str) -> bool:
         for family, _, _, _, sockaddr in addr_info:
             ip_str = sockaddr[0]
             ip = ipaddress.ip_address(ip_str)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
 
             if (
-                ip.is_private
+                not ip.is_global
+                or ip.is_private
                 or ip.is_loopback
                 or ip.is_link_local
                 or ip.is_reserved
@@ -91,23 +100,39 @@ class WebSearchService:
 
     @classmethod
     async def _safe_fetch_html(cls, url: str, max_redirects: int = 3) -> Optional[str]:
-        """Fetches HTML safely with manual redirect handling that re-validates every hop against SSRF."""
+        """Fetches HTML safely with manual SSRF-checked redirects, Content-Type check, and 2 MB stream cap."""
         current_url = url
         try:
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+            async with httpx.AsyncClient(
+                timeout=5.0, follow_redirects=False, trust_env=False
+            ) as client:
                 for _ in range(max_redirects + 1):
                     if not await is_safe_public_url_async(current_url):
                         return None
-                    resp = await client.get(current_url)
-                    if resp.status_code in _REDIRECT_STATUS_CODES:
-                        location = resp.headers.get("location")
-                        if not location:
+                    async with client.stream("GET", current_url) as resp:
+                        if resp.status_code in _REDIRECT_STATUS_CODES:
+                            location = resp.headers.get("location")
+                            if not location:
+                                return None
+                            current_url = urljoin(current_url, location)
+                            continue
+                        if not (200 <= resp.status_code < 400):
                             return None
-                        current_url = urljoin(current_url, location)
-                        continue
-                    if 200 <= resp.status_code < 400:
-                        return resp.text[:200_000]
-                    return None
+                        content_type = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        if content_type and content_type not in _ALLOWED_HTML_CONTENT_TYPES:
+                            return None
+                        chunks: List[bytes] = []
+                        total = 0
+                        async for chunk in resp.aiter_bytes():
+                            total += len(chunk)
+                            if total >= _MAX_FETCH_BYTES:
+                                remaining = _MAX_FETCH_BYTES - (total - len(chunk))
+                                if remaining > 0:
+                                    chunks.append(chunk[:remaining])
+                                break
+                            chunks.append(chunk)
+                        raw = b"".join(chunks)
+                        return raw.decode("utf-8", errors="ignore")[:200_000]
         except Exception:
             return None
         return None
@@ -116,7 +141,9 @@ class WebSearchService:
     async def verify_url(cls, url: str, max_redirects: int = 3) -> bool:
         current_url = url
         try:
-            async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
+            async with httpx.AsyncClient(
+                timeout=3.0, follow_redirects=False, trust_env=False
+            ) as client:
                 for _ in range(max_redirects + 1):
                     if not await is_safe_public_url_async(current_url):
                         return False

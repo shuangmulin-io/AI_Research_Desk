@@ -197,21 +197,27 @@ async def test_sse_does_not_terminate_on_payload_substring_and_evicts_stale():
 
 @pytest.mark.asyncio
 async def test_ssrf_redirect_to_loopback_blocked():
-    redirect_resp = MagicMock()
-    redirect_resp.status_code = 302
-    redirect_resp.headers = {"location": "http://127.0.0.1:8000/api/settings"}
+    class FakeRedirectResp:
+        status_code = 302
+        headers = {"location": "http://127.0.0.1:8000/api/settings"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
 
     fetched_urls = []
 
-    async def fake_get(url):
+    def fake_stream(self, method, url, **kwargs):
         fetched_urls.append(url)
-        return redirect_resp
+        return FakeRedirectResp()
 
     async def fake_is_safe(url):
         return "example.com" in url
 
     with patch("app.services.web_search.is_safe_public_url_async", side_effect=fake_is_safe), \
-         patch("httpx.AsyncClient.get", side_effect=fake_get):
+         patch("httpx.AsyncClient.stream", new=fake_stream):
         html = await WebSearchService._safe_fetch_html("https://example.com/start")
 
     assert html is None

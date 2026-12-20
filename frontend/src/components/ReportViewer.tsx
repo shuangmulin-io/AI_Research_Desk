@@ -137,7 +137,30 @@ export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim 
     <div className="space-y-6 text-slate-200 text-sm leading-relaxed">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        disallowedElements={["img"]}
+        unwrapDisallowed
+        urlTransform={(url) => {
+          try {
+            const parsed = new URL(url, typeof window !== "undefined" ? window.location.origin : "http://localhost");
+            return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : "";
+          } catch {
+            return "";
+          }
+        }}
         components={{
+          a: ({ href, children }) =>
+            href ? (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer nofollow"
+                className="text-blue-400 hover:text-blue-300 underline"
+              >
+                {children}
+              </a>
+            ) : (
+              <span>{children}</span>
+            ),
           h1: ({ children }) => (
             <div className="border-b border-slate-700/80 pb-3 mb-6 pt-2">
               <h1 className="text-xl md:text-2xl font-black tracking-tight text-white flex items-center gap-2">

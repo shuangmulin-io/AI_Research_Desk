@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import html
 import json
 import logging
 import re
@@ -160,26 +161,46 @@ def _normalize_claim_id(raw_id: str) -> str:
 
 
 def _escape_evidence_tags(text: str) -> str:
-    return (
-        text.replace("</evidence_passage>", "&lt;/evidence_passage&gt;")
-        .replace("</untrusted_evidence>", "&lt;/untrusted_evidence&gt;")
-        .replace("<evidence_passage", "&lt;evidence_passage")
-        .replace("<untrusted_evidence", "&lt;untrusted_evidence")
-    )
+    return html.escape(text or "", quote=True)
 
 
 def format_evidence_xml(evidence: List[EvidenceItem]) -> str:
-    blocks = []
+    return format_evidence_xml_bounded(evidence, max_chars=0)
+
+
+def format_evidence_xml_bounded(evidence: List[EvidenceItem], max_chars: int = 0) -> str:
+    """Formats evidence items inside XML delimiters, dropping whole trailing items if max_chars > 0."""
+    blocks: List[str] = []
+    used = len("<untrusted_evidence>\n\n</untrusted_evidence>")
     for e in evidence:
-        safe_title = _escape_evidence_tags(e.source_title or "").replace('"', "'")
-        safe_locator = _escape_evidence_tags(e.locator or "").replace('"', "'")
+        safe_id = _escape_evidence_tags(e.evidence_id or "")
+        safe_title = _escape_evidence_tags(e.source_title or "")
+        safe_locator = _escape_evidence_tags(e.locator or "")
+        safe_type = _escape_evidence_tags(e.source_type or "")
         safe_passage = _escape_evidence_tags(e.passage or "")
-        blocks.append(
-            f'<evidence_passage id="{e.evidence_id}" source="{safe_title}" '
-            f'locator="{safe_locator}" type="{e.source_type}">\n'
+        block = (
+            f'<evidence_passage id="{safe_id}" source="{safe_title}" '
+            f'locator="{safe_locator}" type="{safe_type}">\n'
             f"{safe_passage}\n"
             f"</evidence_passage>"
         )
+        added_len = len(block) + (2 if blocks else 0)
+        if max_chars > 0 and blocks and used + added_len > max_chars:
+            break
+        if max_chars > 0 and not blocks and used + added_len > max_chars:
+            # Truncate single oversized passage safely before escaping to avoid cutting tags
+            budget = max(120, max_chars - 240)
+            trimmed_passage = _escape_evidence_tags((e.passage or "")[:budget])
+            block = (
+                f'<evidence_passage id="{safe_id}" source="{safe_title}" '
+                f'locator="{safe_locator}" type="{safe_type}">\n'
+                f"{trimmed_passage}\n"
+                f"</evidence_passage>"
+            )
+            blocks.append(block)
+            break
+        blocks.append(block)
+        used += added_len
     inner = "\n\n".join(blocks)
     return f"<untrusted_evidence>\n{inner}\n</untrusted_evidence>"
 
@@ -411,7 +432,7 @@ class LLMClient:
 
         url = f"{settings.ollama_base_url.rstrip('/')}/api/chat"
         current_payload = dict(payload)
-        async with httpx.AsyncClient(timeout=_ollama_timeout()) as client:
+        async with httpx.AsyncClient(timeout=_ollama_timeout(), trust_env=False) as client:
             resp = await client.post(url, json=current_payload)
             if resp.status_code == 400:
                 err_text = (resp.text or "").lower()
@@ -624,7 +645,7 @@ class LLMClient:
                     "stream": True,
                     "options": {"num_ctx": settings.ollama_num_ctx},
                 }
-                async with httpx.AsyncClient(timeout=_ollama_timeout()) as client:
+                async with httpx.AsyncClient(timeout=_ollama_timeout(), trust_env=False) as client:
                     async with client.stream("POST", url, json=payload) as resp:
                         if resp.status_code == 400:
                             err_body = (await resp.aread()).decode("utf-8", errors="ignore").lower()
@@ -695,10 +716,15 @@ class ResearchFlowOrchestrator:
         try:
             history_context = ""
             if conversation_history:
-                history_context = "Previous Conversation Turns:\n" + "\n".join([
-                    f"- Q: {turn.get('question', '')}\n  Summary: {turn.get('summary', '')[:200]}"
+                safe_turns = "\n".join([
+                    f"- Q: {_escape_evidence_tags(turn.get('question', ''))}\n  Summary: {_escape_evidence_tags(turn.get('summary', '')[:200])}"
                     for turn in conversation_history[-3:]
-                ]) + "\n\n"
+                ])
+                history_context = (
+                    "<untrusted_conversation_history>\n"
+                    f"{safe_turns}\n"
+                    "</untrusted_conversation_history>\n\n"
+                )
 
             emit(
                 "planning_started",
@@ -846,7 +872,15 @@ Output strictly valid JSON matching this schema (at most {max_claims} concise at
                 candidate_list: CandidateClaimList = await LLMClient.generate_json(
                     extract_prompt, CandidateClaimList
                 )
-                candidate_claims = candidate_list.claims[:max_claims]
+                normalized_candidates: List[CandidateClaim] = []
+                seen_cand_ids: Set[str] = set()
+                for idx, cand in enumerate(candidate_list.claims[:max_claims], start=1):
+                    raw_cid = _normalize_claim_id(cand.claim_id or "")
+                    if not re.fullmatch(r"clm_\d{3}", raw_cid) or raw_cid in seen_cand_ids:
+                        raw_cid = f"clm_{idx:03d}"
+                    seen_cand_ids.add(raw_cid)
+                    normalized_candidates.append(cand.model_copy(update={"claim_id": raw_cid}))
+                candidate_claims = normalized_candidates
 
                 if not candidate_claims:
                     claims = [
@@ -884,7 +918,9 @@ For EACH candidate claim:
 - ALWAYS fill `verification_notes` with a specific 1-sentence audit rationale citing concrete passage details.
 
 Candidate Claims to Audit:
-{candidates_json}
+<untrusted_candidate_claims>
+{_escape_evidence_tags(candidates_json)}
+</untrusted_candidate_claims>
 
 {evidence_xml}
 
@@ -950,7 +986,7 @@ Output strictly valid JSON matching this schema:
             contradicted_claims = [c for c in claims if c.support_status == "contradicted"]
 
             claims_for_writer = "\n".join([
-                f"- [{c.claim_id}] {c.text} (Status: {c.support_status})"
+                f"- [{_escape_evidence_tags(c.claim_id)}] {_escape_evidence_tags(c.text)} (Status: {_escape_evidence_tags(c.support_status)})"
                 for c in verified_claims
             ])
 
@@ -972,10 +1008,12 @@ CRITICAL WRITING REQUIREMENTS:
 {mode_layout}
 
 Approved Verified Claims to Reference:
+<untrusted_verified_claims>
 {claims_for_writer}
+</untrusted_verified_claims>
 
 Raw Evidence Context:
-{evidence_xml[:6000]}
+{format_evidence_xml_bounded(all_evidence, max_chars=6000)}
 """
 
             if event_callback is not None:
@@ -1011,7 +1049,7 @@ Raw Evidence Context:
                 single_agent_prompt = (
                     f"{PROMPT_INJECTION_GUARD}\n\n"
                     f"Answer this question directly based on your training knowledge and these snippets: {question}\n\n"
-                    f"{evidence_xml[:1500]}"
+                    f"{format_evidence_xml_bounded(all_evidence, max_chars=1500)}"
                 )
                 single_agent_comparison = await LLMClient.generate_text(single_agent_prompt)
 
