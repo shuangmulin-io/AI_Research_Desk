@@ -153,6 +153,12 @@ export interface FinalReport {
 
 
 
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  hasMore: boolean;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
@@ -166,6 +172,26 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(message);
   }
   return res.json();
+}
+
+async function fetchPaginated<T>(url: string, init?: RequestInit): Promise<PaginatedResponse<T>> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let message = `Request failed (HTTP ${res.status})`;
+    try {
+      const err = await res.json();
+      message = err.detail || err.message || message;
+    } catch {
+      // keep default HTTP status message
+    }
+    throw new Error(message);
+  }
+  const items: T[] = await res.json();
+  const rawTotal = res.headers.get("X-Total-Count");
+  const total = rawTotal !== null && !Number.isNaN(Number(rawTotal)) ? Number(rawTotal) : items.length;
+  const rawHasMore = res.headers.get("X-Has-More");
+  const hasMore = rawHasMore !== null ? rawHasMore === "true" : items.length < total;
+  return { items, total, hasMore };
 }
 
 export const api = {
@@ -248,6 +274,17 @@ export const api = {
     return fetchJson(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/documents?_t=${Date.now()}`, { cache: "no-store" });
   },
 
+  async getDocumentsPage(
+    collectionId: string,
+    limit: number = 25,
+    offset: number = 0
+  ): Promise<PaginatedResponse<DocumentItem>> {
+    return fetchPaginated(
+      `${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/documents?limit=${limit}&offset=${offset}&_t=${Date.now()}`,
+      { cache: "no-store" }
+    );
+  },
+
   async getCollectionEmbeddingStatus(collectionId: string): Promise<EmbeddingStatus> {
     return fetchJson(
       `${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/embedding-status?_t=${Date.now()}`,
@@ -293,6 +330,17 @@ export const api = {
     return fetchJson(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/runs?_t=${Date.now()}`, {
       cache: "no-store",
     });
+  },
+
+  async getCollectionRunsPage(
+    collectionId: string,
+    limit: number = 15,
+    offset: number = 0
+  ): Promise<PaginatedResponse<SavedRunSummary>> {
+    return fetchPaginated(
+      `${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/runs?limit=${limit}&offset=${offset}&_t=${Date.now()}`,
+      { cache: "no-store" }
+    );
   },
 
   async deleteRun(runId: string): Promise<{ status: string; deleted_run_id: string }> {

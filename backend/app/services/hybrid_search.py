@@ -2,12 +2,17 @@ import asyncio
 import json
 import logging
 from typing import List, Dict, Any, Literal, Optional
+import numpy as np
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.entities import ChunkEntity, DocumentEntity
 from app.models.schemas import EvidenceItem
-from app.services.embeddings import EmbeddingService
+from app.services.embeddings import (
+    EmbeddingService,
+    cosine_similarities_batch,
+    unpack_embedding_f32,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,13 +104,24 @@ class HybridSearchService:
         corpus_tokenized = []
         for chunk, filename in rows:
             meta = json.loads(chunk.metadata_json or "{}")
+            if chunk.embedding_blob:
+                vec = unpack_embedding_f32(chunk.embedding_blob)
+            else:
+                raw_emb = meta.get("embedding") or []
+                vec = (
+                    np.asarray(raw_emb, dtype=np.float32)
+                    if raw_emb
+                    else np.empty((0,), dtype=np.float32)
+                )
             chunks_data.append({
                 "chunk_id": chunk.id,
                 "doc_id": chunk.document_id,
                 "filename": filename,
                 "locator": chunk.locator,
                 "text": chunk.text,
-                "embedding": meta.get("embedding", [])
+                "parent_id": meta.get("parent_id"),
+                "parent_text": meta.get("parent_text"),
+                "vec": vec,
             })
             corpus_tokenized.append(f"{chunk.locator} {chunk.text}".lower().split())
 
@@ -135,18 +151,27 @@ class HybridSearchService:
             vector_sim_map: Dict[str, float] = {}
             if use_vector:
                 query_vector = query_vectors[q_idx] if q_idx < len(query_vectors) else []
-                compatible_vector_scored = []
-                for c in chunks_data:
-                    c_emb = c["embedding"]
-                    if query_vector and c_emb and len(query_vector) == len(c_emb):
-                        score = EmbeddingService.cosine_similarity(query_vector, c_emb)
-                        compatible_vector_scored.append((c["chunk_id"], score))
-                        vector_sim_map[c["chunk_id"]] = score
+                compatible_ids: List[str] = []
+                compatible_vecs: List[np.ndarray] = []
+                q_len = len(query_vector)
+                if q_len > 0:
+                    for c in chunks_data:
+                        vec = c["vec"]
+                        if vec.size == q_len:
+                            compatible_ids.append(c["chunk_id"])
+                            compatible_vecs.append(vec)
 
-                if compatible_vector_scored:
+                if compatible_vecs:
+                    matrix = np.vstack(compatible_vecs).astype(np.float32, copy=False)
+                    scores = cosine_similarities_batch(query_vector, matrix)
+                    compatible_vector_scored = [
+                        (cid, float(score)) for cid, score in zip(compatible_ids, scores)
+                    ]
+                    for cid, score in compatible_vector_scored:
+                        vector_sim_map[cid] = score
                     vector_ranked = sorted(compatible_vector_scored, key=lambda x: x[1], reverse=True)
                     vector_rank_map = {cid: rank for rank, (cid, _) in enumerate(vector_ranked)}
-                elif query_vector and any(c["embedding"] for c in chunks_data) and not warned_dim_mismatch:
+                elif query_vector and any(c["vec"].size > 0 for c in chunks_data) and not warned_dim_mismatch:
                     logger.warning(
                         "Embedding dimension mismatch between query and indexed chunks; falling back to BM25 ranking."
                     )
@@ -184,9 +209,44 @@ class HybridSearchService:
                     combined_score[cid] = score
 
         sorted_by_score = sorted(chunks_data, key=lambda c: combined_score.get(c["chunk_id"], -1.0), reverse=True)
-        candidate_limit = max(top_k * 2, 20)
+        candidate_limit = max(top_k * 3, 24)
         rrf_candidates = sorted_by_score[:candidate_limit]
         chunk_by_id = {c["chunk_id"]: c for c in rrf_candidates}
+
+        def _build_expanded_evidence(
+            ordered: List[tuple], method_label: str
+        ) -> List[EvidenceItem]:
+            items: List[EvidenceItem] = []
+            seen_parents = set()
+            for item, score in ordered:
+                parent_id = item.get("parent_id")
+                parent_text = item.get("parent_text")
+                dedup_key = (item["doc_id"], parent_id) if parent_id else None
+                if dedup_key is not None:
+                    if dedup_key in seen_parents:
+                        continue
+                    seen_parents.add(dedup_key)
+                passage = (
+                    parent_text
+                    if parent_text and len(parent_text) > len(item["text"])
+                    else item["text"]
+                )
+                items.append(
+                    EvidenceItem(
+                        evidence_id=f"ev_{len(items) + 1:03d}",
+                        source_id=item["doc_id"],
+                        source_title=item["filename"],
+                        source_url="",
+                        locator=item["locator"],
+                        passage=passage,
+                        retrieval_method=method_label,
+                        retrieval_score=round(score, 4),
+                        source_type="internal_upload",
+                    )
+                )
+                if len(items) >= top_k:
+                    break
+            return items
 
         ranker = await asyncio.to_thread(cls._get_reranker) if use_rerank else None
         if use_rerank and ranker is not None and RerankRequest is not None and rrf_candidates:
@@ -216,40 +276,14 @@ class HybridSearchService:
                     if score >= min_rerank_score
                 ]
                 filtered.sort(key=lambda item: item[1], reverse=True)
-
-                evidence_items: List[EvidenceItem] = []
-                for idx, (cid, score) in enumerate(filtered[:top_k]):
-                    item = chunk_by_id[cid]
-                    evidence_items.append(EvidenceItem(
-                        evidence_id=f"ev_{idx+1:03d}",
-                        source_id=item["doc_id"],
-                        source_title=item["filename"],
-                        source_url="",
-                        locator=item["locator"],
-                        passage=item["text"],
-                        retrieval_method="hybrid+rerank",
-                        retrieval_score=round(score, 4),
-                        source_type="internal_upload",
-                    ))
-                return evidence_items
+                ordered_reranked = [(chunk_by_id[cid], score) for cid, score in filtered]
+                return _build_expanded_evidence(ordered_reranked, "hybrid+rerank")
             except Exception as e:
                 logger.warning("FlashRank reranking failed, falling back to RRF order: %s", e)
 
-        top_candidates = sorted_by_score[:top_k]
         fallback_method = strategy if strategy in ("bm25", "vector") else "hybrid"
-
-        evidence_items: List[EvidenceItem] = []
-        for idx, item in enumerate(top_candidates):
-            evidence_items.append(EvidenceItem(
-                evidence_id=f"ev_{idx+1:03d}",
-                source_id=item["doc_id"],
-                source_title=item["filename"],
-                source_url="",
-                locator=item["locator"],
-                passage=item["text"],
-                retrieval_method=fallback_method,
-                retrieval_score=round(combined_score.get(item["chunk_id"], 0.0), 4),
-                source_type="internal_upload"
-            ))
-
-        return evidence_items
+        ordered_fallback = [
+            (item, combined_score.get(item["chunk_id"], 0.0))
+            for item in sorted_by_score[:candidate_limit]
+        ]
+        return _build_expanded_evidence(ordered_fallback, fallback_method)

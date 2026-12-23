@@ -97,7 +97,11 @@ async def test_embedding_status_detects_mode_mismatch_and_reindex_restores_sync(
                 meta = json.loads(row.metadata_json or "{}")
                 assert meta["embedding_model"] == "hash_fallback_128"
                 assert meta["embedding_dim"] == 128
-                assert len(meta["embedding"]) == 128
+                assert "embedding" not in meta
+                assert row.embedding_blob is not None
+                assert len(row.embedding_blob) == 128 * 4
+                assert row.embedding_model == "hash_fallback_128"
+                assert row.embedding_dim == 128
                 assert "heading" in meta
 
             # Vector-only search now succeeds with matching 128-d embeddings

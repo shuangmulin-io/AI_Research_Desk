@@ -46,12 +46,20 @@ def run_migrations(database_url: Optional[str] = None) -> None:
     inspect_engine = create_engine(sync_url, poolclass=pool.NullPool)
     try:
         with inspect_engine.connect() as conn:
-            existing_tables = set(inspect(conn).get_table_names())
+            insp = inspect(conn)
+            existing_tables = set(insp.get_table_names())
+            chunk_cols = (
+                {c["name"] for c in insp.get_columns("chunks")}
+                if "chunks" in existing_tables
+                else set()
+            )
     finally:
         inspect_engine.dispose()
 
     if "alembic_version" not in existing_tables and "workspaces" in existing_tables:
-        if "collection_memories" in existing_tables:
+        if "collection_memories" in existing_tables and "embedding_blob" in chunk_cols:
+            command.stamp(cfg, "0004_add_binary_chunk_embeddings")
+        elif "collection_memories" in existing_tables:
             command.stamp(cfg, "0003_add_collection_memories")
         elif "run_spans" in existing_tables:
             command.stamp(cfg, "0002_add_run_spans")

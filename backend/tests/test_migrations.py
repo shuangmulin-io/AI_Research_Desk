@@ -32,7 +32,7 @@ def test_fresh_db_upgrades_to_head(tmp_path: Path):
     db_path = tmp_path / "fresh.db"
     run_migrations(_async_url(db_path))
 
-    assert _current_revision(db_path) == "0003_add_collection_memories"
+    assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
 
     eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
     try:
@@ -49,6 +49,8 @@ def test_fresh_db_upgrades_to_head(tmp_path: Path):
                 "run_spans",
                 "collection_memories",
             }.issubset(tables)
+            chunk_cols = {c["name"] for c in insp.get_columns("chunks")}
+            assert {"embedding_blob", "embedding_model", "embedding_dim"}.issubset(chunk_cols)
             chunk_indexes = {idx["name"] for idx in insp.get_indexes("chunks")}
             span_indexes = {idx["name"] for idx in insp.get_indexes("run_spans")}
             mem_indexes = {idx["name"] for idx in insp.get_indexes("collection_memories")}
@@ -89,13 +91,15 @@ def test_legacy_v1_db_auto_stamps_and_upgrades_preserving_data(tmp_path: Path):
         eng.dispose()
 
     run_migrations(_async_url(db_path))
-    assert _current_revision(db_path) == "0003_add_collection_memories"
+    assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
 
     eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
     try:
         with eng.connect() as conn:
             assert "run_spans" in inspect(conn).get_table_names()
             assert "collection_memories" in inspect(conn).get_table_names()
+            chunk_cols = {c["name"] for c in inspect(conn).get_columns("chunks")}
+            assert "embedding_blob" in chunk_cols
             ws_name = conn.execute(
                 text("SELECT name FROM workspaces WHERE id='ws_1'")
             ).scalar_one()
@@ -139,7 +143,7 @@ def test_legacy_post_rank3_db_auto_stamps_preserving_spans(tmp_path: Path):
         eng.dispose()
 
     run_migrations(_async_url(db_path))
-    assert _current_revision(db_path) == "0003_add_collection_memories"
+    assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
 
     eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
     try:
@@ -157,7 +161,17 @@ def test_downgrade_and_reupgrade_roundtrip(tmp_path: Path):
     cfg = build_alembic_config(_async_url(db_path))
 
     command.upgrade(cfg, "head")
+    assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
+
+    command.downgrade(cfg, "0003_add_collection_memories")
     assert _current_revision(db_path) == "0003_add_collection_memories"
+    eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
+    try:
+        with eng.connect() as conn:
+            chunk_cols = {c["name"] for c in inspect(conn).get_columns("chunks")}
+            assert "embedding_blob" not in chunk_cols
+    finally:
+        eng.dispose()
 
     command.downgrade(cfg, "0002_add_run_spans")
     assert _current_revision(db_path) == "0002_add_run_spans"
@@ -192,7 +206,7 @@ def test_downgrade_and_reupgrade_roundtrip(tmp_path: Path):
         eng.dispose()
 
     command.upgrade(cfg, "head")
-    assert _current_revision(db_path) == "0003_add_collection_memories"
+    assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
 
 
 def test_no_schema_drift_between_models_and_migrations(tmp_path: Path):

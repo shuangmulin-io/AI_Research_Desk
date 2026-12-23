@@ -2,8 +2,9 @@ import asyncio
 import hashlib
 import ipaddress
 import socket
-from typing import List, Optional
+from typing import Any, Iterable, List, Optional
 from urllib.parse import urljoin, urlparse
+import httpcore
 import httpx
 from app.core.config import settings
 from app.models.schemas import EvidenceItem
@@ -30,19 +31,32 @@ def _make_web_source_id(url: str, fallback_idx: int) -> str:
     return f"web_{fallback_idx}"
 
 
-def is_safe_public_url(url: str) -> bool:
-    """Validates that a URL is http/https and does not resolve to private/local/reserved IP addresses (SSRF prevention)."""
+class SSRFBlockedError(httpx.ConnectError):
+    """Raised when an outbound connection is blocked by SSRF or DNS-pinning policy."""
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def resolve_safe_public_ips(hostname: str, port: Optional[int] = None) -> List[str]:
+    """Resolves hostname once and returns all IP literals ONLY if every record is globally routable."""
     try:
-        parsed = urlparse(url)
-        if parsed.scheme.lower() not in ("http", "https"):
-            return False
-
-        if parsed.port not in _ALLOWED_FETCH_PORTS:
-            return False
-
-        hostname = parsed.hostname
+        if port not in _ALLOWED_FETCH_PORTS:
+            return []
         if not hostname:
-            return False
+            return []
 
         hostname_lower = hostname.lower()
         if (
@@ -51,32 +65,125 @@ def is_safe_public_url(url: str) -> bool:
             or hostname_lower.endswith(".internal")
             or hostname_lower.endswith(".localhost")
         ):
-            return False
+            return []
 
-        addr_info = socket.getaddrinfo(hostname, None)
+        addr_info = socket.getaddrinfo(hostname, port or 443, type=socket.SOCK_STREAM)
         if not addr_info:
-            return False
+            return []
 
-        for family, _, _, _, sockaddr in addr_info:
+        public_ips: List[str] = []
+        seen = set()
+        for _, _, _, _, sockaddr in addr_info:
             ip_str = sockaddr[0]
-            ip = ipaddress.ip_address(ip_str)
-            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-                ip = ip.ipv4_mapped
+            if not _is_public_ip(ip_str):
+                return []
+            if ip_str not in seen:
+                seen.add(ip_str)
+                public_ips.append(ip_str)
+        return public_ips
+    except Exception:
+        return []
 
-            if (
-                not ip.is_global
-                or ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_reserved
-                or ip.is_multicast
-                or ip.is_unspecified
-            ):
-                return False
 
-        return True
+async def resolve_safe_public_ips_async(hostname: str, port: Optional[int] = None) -> List[str]:
+    """Async wrapper around resolve_safe_public_ips to keep the event loop non-blocking."""
+    return await asyncio.to_thread(resolve_safe_public_ips, hostname, port)
+
+
+def is_safe_public_url(url: str) -> bool:
+    """Validates that a URL is http/https and does not resolve to private/local/reserved IP addresses (SSRF prevention)."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False
+        if parsed.port not in _ALLOWED_FETCH_PORTS:
+            return False
+        if not parsed.hostname:
+            return False
+        return bool(resolve_safe_public_ips(parsed.hostname, parsed.port))
     except Exception:
         return False
+
+
+class PinnedPublicNetworkBackend(httpcore.AsyncNetworkBackend):
+    """httpcore network backend that resolves DNS once, validates all IPs, and dials the pinned IP literal."""
+
+    def __init__(self, inner: Optional[httpcore.AsyncNetworkBackend] = None):
+        self._inner = inner or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: Optional[float] = None,
+        local_address: Optional[str] = None,
+        socket_options: Optional[Iterable[Any]] = None,
+    ) -> httpcore.AsyncNetworkStream:
+        if port not in (80, 443):
+            raise SSRFBlockedError(f"Blocked non-standard outbound port: {port}")
+
+        pinned_ips = await resolve_safe_public_ips_async(host, port)
+        if not pinned_ips:
+            raise SSRFBlockedError(f"Blocked non-public or unresolvable host: {host}")
+
+        last_err: Optional[Exception] = None
+        for ip_literal in pinned_ips:
+            try:
+                return await self._inner.connect_tcp(
+                    host=ip_literal,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_err = exc
+        assert last_err is not None
+        raise last_err
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: Optional[float] = None,
+        socket_options: Optional[Iterable[Any]] = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise SSRFBlockedError("Unix domain sockets are disabled for external fetches.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class PinnedPublicHTTPTransport(httpx.AsyncHTTPTransport):
+    """httpx AsyncHTTPTransport bound to PinnedPublicNetworkBackend (preserves Host & TLS SNI)."""
+
+    def __init__(
+        self,
+        verify: Any = True,
+        cert: Any = None,
+        limits: httpx.Limits = httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        network_backend: Optional[PinnedPublicNetworkBackend] = None,
+    ):
+        super().__init__(
+            verify=verify,
+            cert=cert,
+            trust_env=False,
+            http1=True,
+            http2=False,
+            limits=limits,
+            retries=0,
+        )
+        self._network_backend = network_backend or PinnedPublicNetworkBackend()
+        ssl_context = httpx.create_ssl_context(verify=verify, cert=cert, trust_env=False)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
+            http1=True,
+            http2=False,
+            retries=0,
+            network_backend=self._network_backend,
+        )
 
 
 async def is_safe_public_url_async(url: str) -> bool:
@@ -104,7 +211,10 @@ class WebSearchService:
         current_url = url
         try:
             async with httpx.AsyncClient(
-                timeout=5.0, follow_redirects=False, trust_env=False
+                timeout=5.0,
+                follow_redirects=False,
+                trust_env=False,
+                transport=PinnedPublicHTTPTransport(),
             ) as client:
                 for _ in range(max_redirects + 1):
                     if not await is_safe_public_url_async(current_url):
@@ -142,7 +252,10 @@ class WebSearchService:
         current_url = url
         try:
             async with httpx.AsyncClient(
-                timeout=3.0, follow_redirects=False, trust_env=False
+                timeout=3.0,
+                follow_redirects=False,
+                trust_env=False,
+                transport=PinnedPublicHTTPTransport(),
             ) as client:
                 for _ in range(max_redirects + 1):
                     if not await is_safe_public_url_async(current_url):

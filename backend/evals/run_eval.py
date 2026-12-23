@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import settings
 from app.crews.flow import ResearchFlowOrchestrator
 from app.models.entities import Base, ChunkEntity, CollectionEntity, DocumentEntity, WorkspaceEntity
-from app.services.embeddings import EmbeddingService
+from app.services.embeddings import EmbeddingService, pack_embedding_f32
 from app.services.hybrid_search import HybridSearchService
 from app.services.ingestion import DocumentIngestionService
 from evals.metrics import (
@@ -84,6 +84,7 @@ async def _seed_ephemeral_collection(
             )
             for idx, chk in enumerate(chunks):
                 emb = embeddings[idx] if idx < len(embeddings) else []
+                emb_model = EmbeddingService.get_active_embedding_model()
                 session.add(
                     ChunkEntity(
                         id=f"{doc_id}_chk_{chk.chunk_index:03d}",
@@ -92,10 +93,13 @@ async def _seed_ephemeral_collection(
                         chunk_index=chk.chunk_index,
                         locator=chk.locator,
                         text=chk.text,
+                        embedding_blob=pack_embedding_f32(emb),
+                        embedding_model=emb_model,
+                        embedding_dim=len(emb),
                         metadata_json=json.dumps(
                             {
-                                "embedding": emb,
-                                "embedding_model": EmbeddingService.get_active_embedding_model(),
+                                **chk.metadata,
+                                "embedding_model": emb_model,
                                 "embedding_dim": len(emb),
                             }
                         ),

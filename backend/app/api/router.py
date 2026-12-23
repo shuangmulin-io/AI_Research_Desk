@@ -15,10 +15,10 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete, update
+from sqlalchemy import select, delete, update, func
 
 
 from app.core.database import get_db, AsyncSessionLocal
@@ -31,7 +31,7 @@ from app.models.schemas import (
     CreateWorkspaceRequest, CreateCollectionRequest, ResearchRunRequest, FinalReport, RunSpan
 )
 from app.services.ingestion import DocumentIngestionService
-from app.services.embeddings import EmbeddingService
+from app.services.embeddings import EmbeddingService, pack_embedding_f32
 from app.services.memory import MemoryService
 from app.services.resilience import circuit_registry
 from app.services.tracing import export_spans_otlp
@@ -116,11 +116,32 @@ async def create_workspace(req: CreateWorkspaceRequest, db: AsyncSession = Depen
     await db.commit()
     return {"id": ws_id, "name": req.name, "description": req.description}
 
+def _set_pagination_headers(
+    response: Response, total: int, limit: int, offset: int, returned_count: int
+) -> None:
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["X-Has-More"] = "true" if (offset + returned_count) < total else "false"
+    response.headers["X-Limit"] = str(limit)
+    response.headers["X-Offset"] = str(offset)
+
+
 @api_router.get("/workspaces")
-async def list_workspaces(db: AsyncSession = Depends(get_db)):
-    stmt = select(WorkspaceEntity).order_by(WorkspaceEntity.created_at.desc())
+async def list_workspaces(
+    response: Response,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    total = int((await db.execute(select(func.count(WorkspaceEntity.id)))).scalar_one() or 0)
+    stmt = (
+        select(WorkspaceEntity)
+        .order_by(WorkspaceEntity.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
     res = await db.execute(stmt)
     workspaces = res.scalars().all()
+    _set_pagination_headers(response, total, limit, offset, len(workspaces))
     return [{"id": w.id, "name": w.name, "description": w.description, "created_at": w.created_at} for w in workspaces]
 
 @api_router.post("/collections")
@@ -132,13 +153,23 @@ async def create_collection(req: CreateCollectionRequest, db: AsyncSession = Dep
     return {"id": col_id, "workspace_id": req.workspace_id, "name": req.name, "description": req.description}
 
 @api_router.get("/collections")
-async def list_collections(workspace_id: str = Query(None), db: AsyncSession = Depends(get_db)):
+async def list_collections(
+    response: Response,
+    workspace_id: str = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    count_stmt = select(func.count(CollectionEntity.id))
     stmt = select(CollectionEntity)
     if workspace_id:
+        count_stmt = count_stmt.where(CollectionEntity.workspace_id == workspace_id)
         stmt = stmt.where(CollectionEntity.workspace_id == workspace_id)
-    stmt = stmt.order_by(CollectionEntity.created_at.desc())
+    total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    stmt = stmt.order_by(CollectionEntity.created_at.desc()).limit(limit).offset(offset)
     res = await db.execute(stmt)
     collections = res.scalars().all()
+    _set_pagination_headers(response, total, limit, offset, len(collections))
     return [{"id": c.id, "workspace_id": c.workspace_id, "name": c.name, "description": c.description} for c in collections]
 
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024  # 25 MB
@@ -239,12 +270,11 @@ async def upload_document(
 
         for i, c in enumerate(chunks):
             chunk_emb = embeddings[i] if i < len(embeddings) else []
+            chunk_dim = len(chunk_emb) or active_emb_dim
             meta = {
-                "page": c.metadata.get("page"),
-                "heading": c.metadata.get("heading"),
-                "embedding": chunk_emb,
+                **c.metadata,
                 "embedding_model": active_emb_model,
-                "embedding_dim": len(chunk_emb) or active_emb_dim,
+                "embedding_dim": chunk_dim,
             }
             chunk_entity = ChunkEntity(
                 id=f"{file_id}_chk_{c.chunk_index:03d}",
@@ -253,7 +283,10 @@ async def upload_document(
                 chunk_index=c.chunk_index,
                 locator=c.locator,
                 text=c.text,
-                metadata_json=json.dumps(meta)
+                metadata_json=json.dumps(meta),
+                embedding_blob=pack_embedding_f32(chunk_emb),
+                embedding_model=active_emb_model,
+                embedding_dim=chunk_dim,
             )
             db.add(chunk_entity)
 
@@ -358,12 +391,13 @@ async def ingest_url_document(
 
     for i, c in enumerate(chunks):
         chunk_emb = embeddings[i] if i < len(embeddings) else []
+        chunk_dim = len(chunk_emb) or active_emb_dim
         meta = {
+            **c.metadata,
             "url": clean_url,
             "title": page_title,
-            "embedding": chunk_emb,
             "embedding_model": active_emb_model,
-            "embedding_dim": len(chunk_emb) or active_emb_dim,
+            "embedding_dim": chunk_dim,
         }
         db.add(
             ChunkEntity(
@@ -374,6 +408,9 @@ async def ingest_url_document(
                 locator=c.locator,
                 text=c.text,
                 metadata_json=json.dumps(meta),
+                embedding_blob=pack_embedding_f32(chunk_emb),
+                embedding_model=active_emb_model,
+                embedding_dim=chunk_dim,
             )
         )
 
@@ -390,10 +427,33 @@ async def ingest_url_document(
 
 
 @api_router.get("/collections/{collection_id}/documents")
-async def list_documents(collection_id: str, db: AsyncSession = Depends(get_db)):
-    stmt = select(DocumentEntity).where(DocumentEntity.collection_id == collection_id)
+async def list_documents(
+    collection_id: str,
+    response: Response,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    total = int(
+        (
+            await db.execute(
+                select(func.count(DocumentEntity.id)).where(
+                    DocumentEntity.collection_id == collection_id
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    stmt = (
+        select(DocumentEntity)
+        .where(DocumentEntity.collection_id == collection_id)
+        .order_by(DocumentEntity.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
     res = await db.execute(stmt)
     docs = res.scalars().all()
+    _set_pagination_headers(response, total, limit, offset, len(docs))
     return [{
         "id": d.id,
         "filename": d.filename,
@@ -416,34 +476,43 @@ async def get_collection_embedding_status(
 
     rows = (
         await db.execute(
-            select(ChunkEntity.metadata_json).where(
-                ChunkEntity.collection_id == collection_id
-            )
+            select(
+                ChunkEntity.embedding_blob,
+                ChunkEntity.embedding_model,
+                ChunkEntity.embedding_dim,
+                ChunkEntity.metadata_json,
+            ).where(ChunkEntity.collection_id == collection_id)
         )
-    ).scalars().all()
+    ).all()
 
     active_model, expected_dim = EmbeddingService.get_expected_embedding_model_and_dim()
     indexed_models: Dict[str, int] = {}
     indexed_dims: Dict[str, int] = {}
     compatible_chunks = 0
 
-    for raw_meta in rows:
-        try:
-            meta = json.loads(raw_meta or "{}")
-        except Exception:
-            meta = {}
-        emb = meta.get("embedding") or []
-        stored_model = str(meta.get("embedding_model") or "unknown")
-        stored_dim = len(emb) if emb else int(meta.get("embedding_dim") or 0)
+    for blob, col_model, col_dim, raw_meta in rows:
+        if blob:
+            has_vec = len(blob) >= 4
+            stored_model = str(col_model or "unknown")
+            stored_dim = int(col_dim or (len(blob) // 4))
+        else:
+            try:
+                meta = json.loads(raw_meta or "{}")
+            except Exception:
+                meta = {}
+            emb = meta.get("embedding") or []
+            has_vec = bool(emb)
+            stored_model = str(meta.get("embedding_model") or "unknown")
+            stored_dim = len(emb) if emb else int(meta.get("embedding_dim") or 0)
 
         indexed_models[stored_model] = indexed_models.get(stored_model, 0) + 1
         dim_key = str(stored_dim)
         indexed_dims[dim_key] = indexed_dims.get(dim_key, 0) + 1
 
         if (
-            emb
+            has_vec
             and stored_model == active_model
-            and (expected_dim == 0 or len(emb) == expected_dim)
+            and (expected_dim == 0 or stored_dim == expected_dim)
         ):
             compatible_chunks += 1
 
@@ -497,14 +566,18 @@ async def reindex_collection(collection_id: str, db: AsyncSession = Depends(get_
 
     for idx, chunk in enumerate(chunks):
         vec = embeddings[idx] if idx < len(embeddings) else []
+        dim = len(vec) or actual_dim
         try:
             meta = json.loads(chunk.metadata_json or "{}")
         except Exception:
             meta = {}
-        meta["embedding"] = vec
+        meta.pop("embedding", None)
         meta["embedding_model"] = actual_model
-        meta["embedding_dim"] = len(vec) or actual_dim
+        meta["embedding_dim"] = dim
         chunk.metadata_json = json.dumps(meta)
+        chunk.embedding_blob = pack_embedding_f32(vec)
+        chunk.embedding_model = actual_model
+        chunk.embedding_dim = dim
 
     await db.commit()
     duration_ms = int((time.perf_counter() - t0) * 1000)
@@ -803,15 +876,33 @@ async def cancel_research_run(run_id: str):
 
 
 @api_router.get("/collections/{collection_id}/runs")
-async def list_collection_runs(collection_id: str, db: AsyncSession = Depends(get_db)):
+async def list_collection_runs(
+    collection_id: str,
+    response: Response,
+    limit: int = Query(20, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    total = int(
+        (
+            await db.execute(
+                select(func.count(ResearchRunEntity.id)).where(
+                    ResearchRunEntity.collection_id == collection_id
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
     stmt = (
         select(ResearchRunEntity)
         .where(ResearchRunEntity.collection_id == collection_id)
         .order_by(ResearchRunEntity.created_at.desc())
-        .limit(50)
+        .limit(limit)
+        .offset(offset)
     )
     res = await db.execute(stmt)
     runs = res.scalars().all()
+    _set_pagination_headers(response, total, limit, offset, len(runs))
     return [
         {
             "id": r.id,

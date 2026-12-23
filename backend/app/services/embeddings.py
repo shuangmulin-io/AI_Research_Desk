@@ -2,12 +2,44 @@ import asyncio
 import hashlib
 import logging
 import math
-from typing import List, Tuple
+from typing import List, Optional, Sequence, Tuple
+import numpy as np
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_EMBED_BATCH_SIZE = 64
+
+
+def pack_embedding_f32(vector: Sequence[float]) -> Optional[bytes]:
+    """Packs a float sequence into compact little-endian float32 bytes."""
+    if not vector:
+        return None
+    return np.asarray(vector, dtype="<f4").tobytes()
+
+
+def unpack_embedding_f32(blob: Optional[bytes]) -> np.ndarray:
+    """Zero-copy unpack of little-endian float32 bytes into a NumPy array."""
+    if not blob:
+        return np.empty((0,), dtype=np.float32)
+    return np.frombuffer(blob, dtype="<f4")
+
+
+def cosine_similarities_batch(query_vec: Sequence[float], matrix: np.ndarray) -> np.ndarray:
+    """Vectorized cosine similarity between query_vec (D,) and matrix (N, D)."""
+    if matrix.size == 0 or not query_vec:
+        return np.empty((0,), dtype=np.float32)
+    q = np.asarray(query_vec, dtype=np.float32)
+    q_norm = float(np.linalg.norm(q))
+    if q_norm == 0.0:
+        return np.zeros((matrix.shape[0],), dtype=np.float32)
+    row_norms = np.linalg.norm(matrix, axis=1)
+    denom = row_norms * q_norm
+    dots = matrix @ q
+    scores = np.zeros((matrix.shape[0],), dtype=np.float32)
+    valid = denom > 0.0
+    scores[valid] = dots[valid] / denom[valid]
+    return scores
 
 
 class EmbeddingService:

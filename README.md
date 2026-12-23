@@ -43,7 +43,7 @@ Query → [1] Query Strategy (sub-questions & search queries)
 > **Threat Model Note:** AI Research Desk v1.0 is designed for **local single-user desktop use** (`127.0.0.1`). If you ever expose it to a LAN or public internet, add authentication/RBAC, rate limiting, and TLS before exposing endpoints.
 
 - **Host & Network Protection**: `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, optional `ALLOWED_HOSTS`), explicit CORS method/header allowlists, loopback-bound frontend (`-H 127.0.0.1`), and `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` headers.
-- **SSRF & Offline Isolation**: Blocks non-global IPs (including `100.64.0.0/10` and `ipv4_mapped`), restricts ports to `{80, 443}`, re-validates every redirect hop manually, enforces HTML `Content-Type` + 2 MB streaming caps, and sets `trust_env=False` on all external fetch and local Ollama HTTP clients.
+- **SSRF & Offline Isolation**: DNS-pinned `httpcore` transport (`PinnedPublicNetworkBackend` / `PinnedPublicHTTPTransport`) closes DNS rebinding (TOCTOU) by validating every A/AAAA record (including `100.64.0.0/10` and `ipv4_mapped`) and dialing the pinned IP literal directly while preserving `Host` and TLS SNI. Restricts ports to `{80, 443}`, disables Unix domain sockets, re-validates every redirect hop manually, enforces HTML `Content-Type` + 2 MB streaming caps, and sets `trust_env=False` on all external fetch and local Ollama HTTP clients.
 - **Strict Offline Frontend Privacy**: Zero external font CDN requests on load; `next.config.js` enforces CSP (`img-src 'self' data: blob:; frame-ancestors 'none'`).
 - **Parser & Upload Guards**: Magic-byte / UTF-8 validation with canonical MIME types, DOCX zip-bomb/entry/ratio/DTD/ENTITY guards, 500-page PDF cap with context-managed file handles, single-token chunk splitting, async `asyncio.to_thread()` parsing, and linear-time `HTMLParser` fallback (no ReDoS).
 - **Prompt-Injection Isolation**: HTML-escaped XML `<untrusted_evidence>`, `<untrusted_candidate_claims>`, `<untrusted_verified_claims>`, and `<untrusted_conversation_history>` delimiters with whole-item truncation and deterministic `clm_001..clm_N` IDs.
@@ -180,6 +180,17 @@ Completed runs automatically persist high-confidence (`supported`, `confidence >
 - **Safe Reuse**: Relevant prior facts are injected into Stage 1 query planning (`prior_memories_loaded` in **Span Waterfall**), while Stage 3b NLI verification remains strictly anchored to freshly retrieved chunks.
 - **Automatic Invalidation**: Deleting a document immediately purges every memory entry referencing that `document_id`.
 - **API**: `GET /api/collections/{collection_id}/memories`, `DELETE /api/collections/{collection_id}/memories/{memory_id}`, and `DELETE /api/collections/{collection_id}/memories`.
+
+### Binary Vector Storage & Paginated APIs
+
+- **Compact `float32` BLOBs**: Embeddings are stored as little-endian `float32` binary blobs (`embedding_blob`, `embedding_model`, `embedding_dim` via Alembic `0004_add_binary_chunk_embeddings`) with vectorized NumPy cosine similarity in `HybridSearchService` and transparent read fallback for legacy JSON-embedded chunks.
+- **Paginated List Endpoints**: `GET /api/workspaces`, `/collections`, `/collections/{id}/documents`, and `/collections/{id}/runs` support bounded `limit`/`offset` params and expose `X-Total-Count`, `X-Has-More`, `X-Limit`, and `X-Offset` headers (CORS-exposed), powering on-demand **"Load more"** buttons in the UI.
+
+### Richer Document Parsing & Parent-Child Chunking
+
+- **Table Extraction**: PDF tables (via PyMuPDF `find_tables()` with bbox prose deduplication) and DOCX `<w:tbl>` tables are extracted into clean GitHub-Flavored Markdown tables with `[Table N]` locators.
+- **OCR Fallback**: Scanned / image-only PDF pages automatically trigger PyMuPDF OCR when `ENABLE_PDF_OCR=true` (degrading gracefully if Tesseract `tessdata` is not installed).
+- **Parent-Child Retrieval**: Documents are indexed as crisp `~180`-word child chunks and expanded at query time to deduplicated `~550`-word parent passages (`<= 2400` chars) for fuller NLI verification context.
 
 ---
 

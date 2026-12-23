@@ -52,6 +52,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "Accept", "Cache-Control"],
+    expose_headers=["X-Total-Count", "X-Has-More", "X-Limit", "X-Offset"],
 )
 
 

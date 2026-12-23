@@ -1,5 +1,5 @@
 import datetime
-from sqlalchemy import Column, String, Integer, Float, Text, DateTime, ForeignKey, Boolean
+from sqlalchemy import Column, String, Integer, Float, Text, DateTime, ForeignKey, Boolean, LargeBinary
 from sqlalchemy.orm import declarative_base, relationship
 
 Base = declarative_base()
@@ -48,6 +48,9 @@ class ChunkEntity(Base):
     locator = Column(String(255), nullable=False)
     text = Column(Text, nullable=False)
     metadata_json = Column(Text, default="{}")
+    embedding_blob = Column(LargeBinary, nullable=True)
+    embedding_model = Column(String(128), nullable=True)
+    embedding_dim = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     
     document = relationship("DocumentEntity", back_populates="chunks")

@@ -56,7 +56,13 @@ export default function Home() {
   const [collections, setCollections] = useState<Collection[]>([]);
   const [selectedCollection, setSelectedCollection] = useState<string>("");
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [totalDocuments, setTotalDocuments] = useState(0);
+  const [hasMoreDocuments, setHasMoreDocuments] = useState(false);
+  const [isLoadingMoreDocs, setIsLoadingMoreDocs] = useState(false);
   const [savedRuns, setSavedRuns] = useState<SavedRunSummary[]>([]);
+  const [totalSavedRuns, setTotalSavedRuns] = useState(0);
+  const [hasMoreRuns, setHasMoreRuns] = useState(false);
+  const [isLoadingMoreRuns, setIsLoadingMoreRuns] = useState(false);
   const [isCreatingCollection, setIsCreatingCollection] = useState(false);
   const [newCollectionName, setNewCollectionName] = useState("");
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
@@ -212,12 +218,32 @@ export default function Home() {
     }
   };
 
+  const DOCS_PAGE_SIZE = 25;
+  const RUNS_PAGE_SIZE = 15;
+
   const loadDocuments = async (colId: string) => {
     try {
-      const docs = await api.getDocuments(colId);
-      setDocuments(docs);
+      const page = await api.getDocumentsPage(colId, DOCS_PAGE_SIZE, 0);
+      setDocuments(page.items);
+      setTotalDocuments(page.total);
+      setHasMoreDocuments(page.hasMore);
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const handleLoadMoreDocuments = async () => {
+    if (!selectedCollection || isLoadingMoreDocs || !hasMoreDocuments) return;
+    setIsLoadingMoreDocs(true);
+    try {
+      const page = await api.getDocumentsPage(selectedCollection, DOCS_PAGE_SIZE, documents.length);
+      setDocuments((prev) => [...prev, ...page.items]);
+      setTotalDocuments(page.total);
+      setHasMoreDocuments(page.hasMore);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsLoadingMoreDocs(false);
     }
   };
 
@@ -254,10 +280,27 @@ export default function Home() {
 
   const loadSavedRuns = async (colId: string) => {
     try {
-      const runs = await api.getCollectionRuns(colId);
-      setSavedRuns(runs);
+      const page = await api.getCollectionRunsPage(colId, RUNS_PAGE_SIZE, 0);
+      setSavedRuns(page.items);
+      setTotalSavedRuns(page.total);
+      setHasMoreRuns(page.hasMore);
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const handleLoadMoreRuns = async () => {
+    if (!selectedCollection || isLoadingMoreRuns || !hasMoreRuns) return;
+    setIsLoadingMoreRuns(true);
+    try {
+      const page = await api.getCollectionRunsPage(selectedCollection, RUNS_PAGE_SIZE, savedRuns.length);
+      setSavedRuns((prev) => [...prev, ...page.items]);
+      setTotalSavedRuns(page.total);
+      setHasMoreRuns(page.hasMore);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsLoadingMoreRuns(false);
     }
   };
 
@@ -805,7 +848,7 @@ export default function Home() {
                 <span>Collection Sources</span>
               </div>
               <span className="text-xs font-mono text-slate-400 bg-slate-900/80 px-2.5 py-1 rounded-full border border-slate-800">
-                {documents.length} files
+                {totalDocuments} files
               </span>
             </div>
 
@@ -967,6 +1010,18 @@ export default function Home() {
                   </div>
                 ))
               )}
+              {hasMoreDocuments && (
+                <button
+                  type="button"
+                  onClick={handleLoadMoreDocuments}
+                  disabled={isLoadingMoreDocs}
+                  className="w-full py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-800 text-[11px] font-semibold text-blue-300 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {isLoadingMoreDocs
+                    ? "Loading..."
+                    : `Load more documents (${documents.length} of ${totalDocuments})`}
+                </button>
+              )}
             </div>
 
             {/* Drag-and-Drop Upload Box */}
@@ -1063,7 +1118,7 @@ export default function Home() {
                 <span>Saved Runs</span>
               </div>
               <span className="text-xs font-mono text-slate-400 bg-slate-900/80 px-2.5 py-1 rounded-full border border-slate-800">
-                {savedRuns.length}
+                {totalSavedRuns}
               </span>
             </div>
 
@@ -1123,6 +1178,18 @@ export default function Home() {
                     </div>
                   );
                 })
+              )}
+              {hasMoreRuns && (
+                <button
+                  type="button"
+                  onClick={handleLoadMoreRuns}
+                  disabled={isLoadingMoreRuns}
+                  className="w-full py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-800 text-[11px] font-semibold text-emerald-300 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {isLoadingMoreRuns
+                    ? "Loading..."
+                    : `Load more runs (${savedRuns.length} of ${totalSavedRuns})`}
+                </button>
               )}
             </div>
           </div>

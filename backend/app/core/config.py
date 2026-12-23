@@ -31,6 +31,7 @@ _ALLOWED_ENV_KEYS = frozenset({
     "LLM_CIRCUIT_COOLDOWN_SECONDS",
     "ONLINE_FALLBACK_MODELS",
     "ALLOW_OFFLINE_FALLBACK",
+    "ENABLE_PDF_OCR",
 })
 
 
@@ -146,6 +147,9 @@ class Settings(BaseModel):
         "gemini-3.5-flash-lite,gemini-4-hydrogen",
     )
     allow_offline_fallback: bool = _parse_bool(os.getenv("ALLOW_OFFLINE_FALLBACK", "false"), False)
+
+    # Optional Document Parsing
+    enable_pdf_ocr: bool = _parse_bool(os.getenv("ENABLE_PDF_OCR", "true"), True)
     
     # Storage Paths
     database_url: str = f"sqlite+aiosqlite:///{DATA_DIR / 'ai_research_desk.db'}"
