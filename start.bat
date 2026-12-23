@@ -27,7 +27,7 @@ if not exist venv (
     venv\Scripts\python -m pip install --upgrade pip >nul 2>&1
     venv\Scripts\pip install -r requirements.txt
 ) else (
-    venv\Scripts\python -c "import fastapi" >nul 2>&1
+    venv\Scripts\python -c "import fastapi, alembic" >nul 2>&1
     if %errorlevel% neq 0 (
         echo [*] Installing missing backend dependencies...
         venv\Scripts\pip install -r requirements.txt

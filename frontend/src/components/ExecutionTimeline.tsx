@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useState } from "react";
-import { EvidenceItem } from "@/lib/api";
+import React, { useEffect, useState } from "react";
+import { EvidenceItem, RunSpan } from "@/lib/api";
 import {
   Brain,
   Search,
@@ -14,6 +14,9 @@ import {
   Terminal,
   GitBranch,
   FileText,
+  BarChart3,
+  AlertTriangle,
+  Slash,
 } from "lucide-react";
 
 export interface TimelineEvent {
@@ -37,7 +40,56 @@ interface Props {
   isRunning?: boolean;
   plan?: TracePlan | null;
   retrievedEvidence?: EvidenceItem[];
+  spans?: RunSpan[];
 }
+
+const STAGE_STYLE: Record<string, { label: string; badge: string; bar: string }> = {
+  planning: {
+    label: "PLAN",
+    badge: "bg-blue-500/15 text-blue-300 border-blue-500/30",
+    bar: "bg-blue-500",
+  },
+  retrieval: {
+    label: "RETR",
+    badge: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
+    bar: "bg-cyan-500",
+  },
+  extract: {
+    label: "EXTR",
+    badge: "bg-violet-500/15 text-violet-300 border-violet-500/30",
+    bar: "bg-violet-500",
+  },
+  verify: {
+    label: "VERF",
+    badge: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+    bar: "bg-amber-500",
+  },
+  writing: {
+    label: "WRIT",
+    badge: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+    bar: "bg-emerald-500",
+  },
+  single_agent: {
+    label: "BASE",
+    badge: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
+    bar: "bg-indigo-500",
+  },
+  url_verify: {
+    label: "URLS",
+    badge: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+    bar: "bg-sky-500",
+  },
+};
+
+const formatDuration = (ms: number) => {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+  return `${Math.max(0, Math.round(ms))}ms`;
+};
+
+const formatTokenCount = (count: number) => {
+  if (count >= 1000) return `${(count / 1000).toFixed(1)}k`;
+  return `${count}`;
+};
 
 const PLAIN_ENGLISH_STAGE_HINTS: Record<string, string> = {
   planning: "Breaking your question into focused research sub-questions so nothing important is missed...",
@@ -52,9 +104,11 @@ export const ExecutionTimeline: React.FC<Props> = ({
   isRunning = false,
   plan = null,
   retrievedEvidence = [],
+  spans = [],
 }) => {
   const [showLogs, setShowLogs] = useState(true);
-  const [activeTab, setActiveTab] = useState<"log" | "trace">("log");
+  const [activeTab, setActiveTab] = useState<"log" | "trace" | "spans">("log");
+  const [expandedSpanId, setExpandedSpanId] = useState<string | null>(null);
 
   const stages = [
     { id: "planning", step: "1", title: "Query Strategy", subtitle: "Decompose & Plan", icon: Brain },
@@ -84,6 +138,33 @@ export const ExecutionTimeline: React.FC<Props> = ({
   const isComplete = currentStage === "completed";
   const activeHint = isRunning && !isComplete ? PLAIN_ENGLISH_STAGE_HINTS[currentStage] : null;
   const hasTraceData = Boolean(plan?.subquestions?.length) || retrievedEvidence.length > 0;
+
+  useEffect(() => {
+    if (events.length === 0 && !hasTraceData && spans.length > 0) {
+      setActiveTab("spans");
+      setShowLogs(true);
+    }
+  }, [events.length, hasTraceData, spans.length]);
+
+  const totalSpanDurationMs =
+    spans.length > 0
+      ? Math.max(
+          1,
+          ...spans.map((s) => s.end_ms || 0),
+          spans.reduce((acc, s) => acc + (s.duration_ms || 0), 0) === 0 ? 1 : 0
+        )
+      : 1;
+  const totalInputTokens = spans.reduce((acc, s) => acc + (s.input_tokens || 0), 0);
+  const totalOutputTokens = spans.reduce((acc, s) => acc + (s.output_tokens || 0), 0);
+  const totalSpanCost = spans.reduce((acc, s) => acc + (s.estimated_cost_usd || 0), 0);
+  const slowestSpan =
+    spans.length > 0
+      ? spans.reduce((prev, curr) => ((curr.duration_ms || 0) > (prev.duration_ms || 0) ? curr : prev))
+      : null;
+  const slowestPct =
+    slowestSpan && totalSpanDurationMs > 0
+      ? Math.min(100, Math.round(((slowestSpan.duration_ms || 0) / totalSpanDurationMs) * 100))
+      : 0;
 
   return (
     <div className="glass-panel rounded-3xl p-6 mb-8 border border-slate-800/80 shadow-2xl bg-gradient-to-b from-slate-900/60 to-slate-950/90">
@@ -173,11 +254,11 @@ export const ExecutionTimeline: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Collapsible Activity Log & Plan/Retrieval Trace Tabs */}
-      {(events.length > 0 || hasTraceData) && (
+      {/* Collapsible Activity Log, Plan/Retrieval Trace & Span Waterfall Tabs */}
+      {(events.length > 0 || hasTraceData || spans.length > 0) && (
         <div className="mt-5 pt-4 border-t border-slate-800/80">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
@@ -208,6 +289,22 @@ export const ExecutionTimeline: React.FC<Props> = ({
               >
                 <GitBranch className="w-3.5 h-3.5" />
                 <span>Plan &amp; Retrieval Trace ({retrievedEvidence.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("spans");
+                  setShowLogs(true);
+                }}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-mono transition-colors cursor-pointer border ${
+                  activeTab === "spans" && showLogs
+                    ? "bg-slate-800 text-violet-300 border-slate-700"
+                    : "text-slate-400 border-transparent hover:text-slate-200 hover:bg-slate-900"
+                }`}
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                <span>Span Waterfall ({spans.length})</span>
               </button>
             </div>
 
@@ -299,6 +396,144 @@ export const ExecutionTimeline: React.FC<Props> = ({
                 <div className="text-slate-500 text-xs">
                   Trace details will appear here as planning and retrieval complete.
                 </div>
+              )}
+            </div>
+          )}
+
+          {showLogs && activeTab === "spans" && (
+            <div className="max-h-72 overflow-y-auto space-y-2.5 bg-slate-950/80 p-4 rounded-2xl border border-slate-900 shadow-inner text-xs">
+              {spans.length === 0 ? (
+                <div className="text-slate-500 text-xs">
+                  Span timing and token breakdown will appear as each stage completes.
+                </div>
+              ) : (
+                <>
+                  {/* Summary Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800/80 text-[11px] font-mono">
+                    <div className="flex flex-wrap items-center gap-3 text-slate-300">
+                      <span>Total: <strong className="text-white">{formatDuration(totalSpanDurationMs)}</strong></span>
+                      {(totalInputTokens > 0 || totalOutputTokens > 0) && (
+                        <span className="text-slate-400">
+                          {formatTokenCount(totalInputTokens)} in / {formatTokenCount(totalOutputTokens)} out
+                        </span>
+                      )}
+                      <span className="text-emerald-400">
+                        {totalSpanCost > 0 ? `$${totalSpanCost.toFixed(4)}` : "$0.00 (Offline/Est.)"}
+                      </span>
+                    </div>
+                    {slowestSpan && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px]">
+                        Slowest: {slowestSpan.stage} • {slowestPct}%
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Waterfall Rows */}
+                  <div className="space-y-1.5">
+                    {spans.map((sp) => {
+                      const style = STAGE_STYLE[sp.stage] || {
+                        label: sp.stage.slice(0, 4).toUpperCase(),
+                        badge: "bg-slate-800 text-slate-300 border-slate-700",
+                        bar: "bg-slate-500",
+                      };
+                      const barColor =
+                        sp.status === "error"
+                          ? "bg-red-500"
+                          : sp.status === "cancelled"
+                          ? "bg-amber-500"
+                          : style.bar;
+                      const offsetPct = Math.min(98, Math.max(0, ((sp.start_ms || 0) / totalSpanDurationMs) * 100));
+                      const rawWidthPct = ((sp.duration_ms || 0) / totalSpanDurationMs) * 100;
+                      const widthPct = Math.min(100 - offsetPct, Math.max(2, rawWidthPct));
+                      const isExpanded = expandedSpanId === sp.span_id;
+                      const attrEntries = Object.entries(sp.attributes || {});
+
+                      return (
+                        <div
+                          key={sp.span_id}
+                          className="rounded-xl bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 transition-colors overflow-hidden"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setExpandedSpanId(isExpanded ? null : sp.span_id)}
+                            className="w-full px-3 py-2 grid grid-cols-12 items-center gap-2 text-left cursor-pointer"
+                          >
+                            <div className="col-span-5 sm:col-span-4 flex items-center gap-2 min-w-0">
+                              <span className={`px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold shrink-0 ${style.badge}`}>
+                                {style.label}
+                              </span>
+                              <span className="text-slate-200 font-medium truncate text-[11px]" title={sp.name}>
+                                {sp.name}
+                              </span>
+                            </div>
+
+                            <div className="col-span-4 sm:col-span-5">
+                              <div className="relative h-2.5 w-full rounded-full bg-slate-950 border border-slate-800/80 overflow-hidden">
+                                <div
+                                  className={`absolute top-0 bottom-0 rounded-full ${barColor} opacity-90 transition-all`}
+                                  style={{ left: `${offsetPct}%`, width: `${widthPct}%` }}
+                                  title={`${sp.start_ms}ms → ${sp.end_ms}ms (${sp.duration_ms}ms)`}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="col-span-3 flex items-center justify-end gap-1.5 font-mono text-[10px] shrink-0">
+                              <span className="text-slate-200">{formatDuration(sp.duration_ms || 0)}</span>
+                              {(sp.input_tokens > 0 || sp.output_tokens > 0) && (
+                                <span className="hidden md:inline text-slate-500">
+                                  {formatTokenCount(sp.input_tokens + sp.output_tokens)} tok
+                                </span>
+                              )}
+                              {sp.status === "ok" ? (
+                                <CheckCircle className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              ) : sp.status === "cancelled" ? (
+                                <Slash className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              ) : (
+                                <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                              )}
+                            </div>
+                          </button>
+
+                          {(isExpanded || sp.status !== "ok") && (
+                            <div className="px-3 pb-2.5 pt-1 border-t border-slate-800/60 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
+                                {sp.start_ms}ms → {sp.end_ms}ms
+                              </span>
+                              {sp.model && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-blue-300">
+                                  model: {sp.model}
+                                </span>
+                              )}
+                              {(sp.input_tokens > 0 || sp.output_tokens > 0) && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-300">
+                                  {sp.input_tokens} in / {sp.output_tokens} out
+                                </span>
+                              )}
+                              {sp.estimated_cost_usd > 0 && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-emerald-300">
+                                  ${sp.estimated_cost_usd.toFixed(5)}
+                                </span>
+                              )}
+                              {attrEntries.map(([k, v]) => (
+                                <span
+                                  key={k}
+                                  className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400"
+                                >
+                                  {k}: {String(v)}
+                                </span>
+                              ))}
+                              {sp.error_message && (
+                                <span className="w-full mt-1 px-2 py-1 rounded bg-red-500/10 border border-red-500/20 text-red-300">
+                                  {sp.error_message}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
               )}
             </div>
           )}

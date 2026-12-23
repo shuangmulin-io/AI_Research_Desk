@@ -23,6 +23,7 @@ class CollectionEntity(Base):
     
     workspace = relationship("WorkspaceEntity", back_populates="collections")
     documents = relationship("DocumentEntity", back_populates="collection", cascade="all, delete-orphan")
+    memories = relationship("CollectionMemoryEntity", back_populates="collection", cascade="all, delete-orphan")
 
 class DocumentEntity(Base):
     __tablename__ = "documents"
@@ -60,3 +61,46 @@ class ResearchRunEntity(Base):
     report_json = Column(Text, default="{}")
     metrics_json = Column(Text, default="{}")
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    spans = relationship("RunSpanEntity", back_populates="run", cascade="all, delete-orphan")
+
+
+class RunSpanEntity(Base):
+    __tablename__ = "run_spans"
+    id = Column(String(64), primary_key=True)
+    run_id = Column(String(36), ForeignKey("research_runs.id", ondelete="CASCADE"), nullable=False, index=True)
+    parent_span_id = Column(String(64), nullable=True)
+    stage = Column(String(64), nullable=False)
+    name = Column(String(255), nullable=False)
+    start_ms = Column(Integer, default=0)
+    end_ms = Column(Integer, default=0)
+    duration_ms = Column(Integer, default=0)
+    input_tokens = Column(Integer, default=0)
+    output_tokens = Column(Integer, default=0)
+    estimated_cost_usd = Column(Float, default=0.0)
+    model = Column(String(128), default="")
+    status = Column(String(32), default="ok")
+    error_message = Column(Text, default="")
+    attributes_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    run = relationship("ResearchRunEntity", back_populates="spans")
+
+
+class CollectionMemoryEntity(Base):
+    __tablename__ = "collection_memories"
+    id = Column(String(64), primary_key=True)
+    collection_id = Column(String(36), ForeignKey("collections.id", ondelete="CASCADE"), nullable=False, index=True)
+    source_run_id = Column(String(36), ForeignKey("research_runs.id", ondelete="SET NULL"), nullable=True)
+    fact_text = Column(Text, nullable=False)
+    fact_hash = Column(String(64), nullable=False, index=True)
+    claim_type = Column(String(64), default="source_fact")
+    confidence = Column(Float, default=1.0)
+    verification_notes = Column(Text, default="")
+    source_document_ids_json = Column(Text, default="[]")
+    source_locators_json = Column(Text, default="[]")
+    hit_count = Column(Integer, default=1)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    updated_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    collection = relationship("CollectionEntity", back_populates="memories")

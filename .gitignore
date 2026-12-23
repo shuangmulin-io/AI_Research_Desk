@@ -22,6 +22,8 @@ backend/data/*.sqlite3
 backend/data/uploads/*
 !backend/data/uploads/.gitkeep
 backend/data/flashrank_cache/
+backend/evals/results/*
+!backend/evals/results/.gitkeep
 sample_docs/
 
 # ------------------------------------------------------------------------------

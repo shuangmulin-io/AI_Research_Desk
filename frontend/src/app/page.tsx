@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import {
   api, Workspace, Collection, DocumentItem, FinalReport, ClaimItem, EvidenceItem,
-  ResearchMode, SavedRunSummary, ProviderStatus, API_BASE_URL
+  ResearchMode, SavedRunSummary, ProviderStatus, RunSpan, EmbeddingStatus, API_BASE_URL
 } from "@/lib/api";
 import { ClaimPill } from "@/components/ClaimPill";
 import { ExecutionTimeline, TimelineEvent, TracePlan } from "@/components/ExecutionTimeline";
@@ -60,6 +60,9 @@ export default function Home() {
   const [isCreatingCollection, setIsCreatingCollection] = useState(false);
   const [newCollectionName, setNewCollectionName] = useState("");
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
+  const [embeddingStatus, setEmbeddingStatus] = useState<EmbeddingStatus | null>(null);
+  const [isReindexing, setIsReindexing] = useState(false);
+  const [reindexNotice, setReindexNotice] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [ingestUrlValue, setIngestUrlValue] = useState("");
@@ -77,6 +80,7 @@ export default function Home() {
   const [streamingMarkdown, setStreamingMarkdown] = useState("");
   const [tracePlan, setTracePlan] = useState<TracePlan | null>(null);
   const [traceEvidence, setTraceEvidence] = useState<EvidenceItem[]>([]);
+  const [traceSpans, setTraceSpans] = useState<RunSpan[]>([]);
 
   // Multi-Turn Thread
   const [researchThread, setResearchThread] = useState<FinalReport[]>([]);
@@ -163,13 +167,16 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ app_mode: newMode }),
       });
-      loadHealthAndWorkspaces();
+      await loadHealthAndWorkspaces();
+      if (selectedCollection) {
+        await loadEmbeddingStatus(selectedCollection);
+      }
     } catch (e) {
       console.error(e);
     }
   };
 
-  const handleSettingsSaved = (updatedData?: any) => {
+  const handleSettingsSaved = async (updatedData?: any) => {
     if (updatedData) {
       setHealthInfo((prev: any) => ({
         ...prev,
@@ -177,7 +184,10 @@ export default function Home() {
         llm_model: updatedData.llm_model,
       }));
     }
-    loadHealthAndWorkspaces();
+    await loadHealthAndWorkspaces();
+    if (selectedCollection) {
+      await loadEmbeddingStatus(selectedCollection);
+    }
   };
 
   const loadCollections = async (wsId: string) => {
@@ -189,11 +199,13 @@ export default function Home() {
         setSelectedCollection(defaultCol.id);
         loadDocuments(defaultCol.id);
         loadSavedRuns(defaultCol.id);
+        loadEmbeddingStatus(defaultCol.id);
       } else {
         setCollections(cols);
         setSelectedCollection(cols[0].id);
         loadDocuments(cols[0].id);
         loadSavedRuns(cols[0].id);
+        loadEmbeddingStatus(cols[0].id);
       }
     } catch (e) {
       console.error(e);
@@ -206,6 +218,37 @@ export default function Home() {
       setDocuments(docs);
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const loadEmbeddingStatus = async (colId: string) => {
+    try {
+      const status = await api.getCollectionEmbeddingStatus(colId);
+      setEmbeddingStatus(status);
+    } catch {
+      setEmbeddingStatus(null);
+    }
+  };
+
+  const handleReindexCollection = async () => {
+    if (!selectedCollection || isReindexing) return;
+    setIsReindexing(true);
+    setUploadError(null);
+    setReindexNotice(null);
+    try {
+      const res = await api.reindexCollection(selectedCollection);
+      await loadEmbeddingStatus(selectedCollection);
+      if (res.status === "empty") {
+        setReindexNotice("No chunks to re-index in this collection.");
+      } else {
+        setReindexNotice(
+          `Re-indexed ${res.reindexed_chunks} chunks with ${res.embedding_model} (${res.embedding_dim}d) in ${(res.duration_ms / 1000).toFixed(2)}s.`
+        );
+      }
+    } catch (err: any) {
+      setUploadError(err.message || "Failed to re-index collection");
+    } finally {
+      setIsReindexing(false);
     }
   };
 
@@ -229,12 +272,15 @@ export default function Home() {
     setTimelineEvents([]);
     setTracePlan(null);
     setTraceEvidence([]);
+    setTraceSpans([]);
     setStreamingMarkdown("");
     setActiveRunId(null);
     setIsRunning(false);
     setUploadError(null);
+    setReindexNotice(null);
     loadDocuments(colId);
     loadSavedRuns(colId);
+    loadEmbeddingStatus(colId);
   };
 
   const handleCreateCollection = async () => {
@@ -257,6 +303,20 @@ export default function Home() {
       const report = await api.getRunReport(run.id);
       if (report && report.answer_markdown) {
         setResearchThread([report]);
+        setCurrentStage("completed");
+        setTimelineEvents([]);
+        setTracePlan(null);
+        setTraceEvidence(report.evidence_packets || []);
+        if (report.spans && report.spans.length > 0) {
+          setTraceSpans(report.spans);
+        } else {
+          try {
+            const spanRes = await api.getRunSpans(run.id);
+            setTraceSpans(spanRes.spans || []);
+          } catch {
+            setTraceSpans([]);
+          }
+        }
         setActiveInspector(null);
         setComparisonReport(null);
         setUploadError(null);
@@ -289,6 +349,7 @@ export default function Home() {
         await api.uploadDocument(selectedCollection, files[i]);
       }
       await loadDocuments(selectedCollection);
+      await loadEmbeddingStatus(selectedCollection);
     } catch (err: any) {
       setUploadError(err.message || "Failed to upload file");
     } finally {
@@ -321,6 +382,7 @@ export default function Home() {
       await api.ingestUrl(selectedCollection, trimmed);
       setIngestUrlValue("");
       await loadDocuments(selectedCollection);
+      await loadEmbeddingStatus(selectedCollection);
     } catch (err: any) {
       setUploadError(err.message || "Failed to ingest web URL");
     } finally {
@@ -335,6 +397,7 @@ export default function Home() {
       await api.deleteDocument(docId);
       if (selectedCollection) {
         await loadDocuments(selectedCollection);
+        await loadEmbeddingStatus(selectedCollection);
       }
     } catch (err: any) {
       console.error("Failed to delete document", err);
@@ -352,6 +415,7 @@ export default function Home() {
     setStreamingMarkdown("");
     setTracePlan(null);
     setTraceEvidence([]);
+    setTraceSpans([]);
     setCurrentStage("planning");
     setUploadError(null);
 
@@ -416,9 +480,26 @@ export default function Home() {
             if (data?.delta) {
               setStreamingMarkdown((prev) => prev + data.delta);
             }
+          } else if (eventType === "llm_fallback") {
+            setTimelineEvents((prev) => [
+              ...prev,
+              {
+                stage: "planning",
+                message: `Model fallback: ${data.from_model} → ${data.to_model} (${data.reason || "transient error"})`,
+              },
+            ]);
+          } else if (eventType === "span_recorded") {
+            if (data?.span?.span_id) {
+              setTraceSpans((prev) =>
+                prev.some((s) => s.span_id === data.span.span_id) ? prev : [...prev, data.span]
+              );
+            }
           } else if (eventType === "run_completed") {
             setCurrentStage("completed");
             setResearchThread((prev) => [...prev, data.report]);
+            if (data.report?.spans && data.report.spans.length > 0) {
+              setTraceSpans(data.report.spans);
+            }
             setStreamingMarkdown("");
             setActiveRunId(null);
             setIsRunning(false);
@@ -778,6 +859,72 @@ export default function Home() {
               )}
             </div>
 
+            {/* Embedding-Mode Sync Banner & 1-Click Re-index */}
+            {embeddingStatus && embeddingStatus.total_chunks > 0 && (
+              embeddingStatus.needs_reindex ? (
+                <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-[11px]">
+                  <div className="flex items-start gap-2 text-amber-300 font-semibold">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      Embedding Mode Mismatch ({embeddingStatus.mismatched_chunks}/{embeddingStatus.total_chunks} chunks)
+                    </span>
+                  </div>
+                  <p className="text-amber-200/80 leading-relaxed">
+                    Indexed with <span className="font-mono">{Object.keys(embeddingStatus.indexed_models).join(", ")}</span>; active{" "}
+                    <span className="font-mono">{embeddingStatus.active_mode}</span> mode expects{" "}
+                    <span className="font-mono">{embeddingStatus.active_embedding_model}</span>. Semantic search falls back to BM25 until synced.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleReindexCollection}
+                    disabled={isReindexing}
+                    className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isReindexing ? "animate-spin" : ""}`} />
+                    <span>
+                      {isReindexing
+                        ? "Re-indexing vectors..."
+                        : `Re-index Collection (${embeddingStatus.total_chunks})`}
+                    </span>
+                  </button>
+                </div>
+              ) : (
+                <div className="px-3 py-2 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                    <span className="text-emerald-200 font-mono truncate" title={embeddingStatus.active_embedding_model}>
+                      Synced • {embeddingStatus.active_embedding_model}
+                      {embeddingStatus.active_embedding_dim > 0 ? ` (${embeddingStatus.active_embedding_dim}d)` : ""}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleReindexCollection}
+                    disabled={isReindexing}
+                    className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-700 text-[10px] font-semibold text-slate-300 hover:text-white shrink-0 cursor-pointer disabled:opacity-50"
+                    title="Re-compute embeddings for all chunks in this collection"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isReindexing ? "animate-spin" : ""}`} />
+                    <span>{isReindexing ? "Syncing..." : "Re-index"}</span>
+                  </button>
+                </div>
+              )
+            )}
+
+            {reindexNotice && (
+              <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-300 flex items-center justify-between gap-2">
+                <span>{reindexNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setReindexNotice(null)}
+                  className="text-emerald-400 hover:text-emerald-200 cursor-pointer shrink-0"
+                  aria-label="Dismiss re-index notice"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
             {/* Document List */}
             <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
               {documents.length === 0 ? (
@@ -995,6 +1142,10 @@ export default function Home() {
                   onClick={() => {
                     setResearchThread([]);
                     setQuestion("");
+                    setTimelineEvents([]);
+                    setTracePlan(null);
+                    setTraceEvidence([]);
+                    setTraceSpans([]);
                   }}
                   className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 transition-all"
                 >
@@ -1112,7 +1263,7 @@ export default function Home() {
           </div>
 
           {/* Active Live Timeline & Event Stream */}
-          {(isRunning || timelineEvents.length > 0) && (
+          {(isRunning || timelineEvents.length > 0 || traceSpans.length > 0) && (
             <div className="space-y-4 no-print">
               <ExecutionTimeline
                 currentStage={currentStage}
@@ -1120,6 +1271,7 @@ export default function Home() {
                 isRunning={isRunning}
                 plan={tracePlan}
                 retrievedEvidence={traceEvidence}
+                spans={traceSpans}
               />
             </div>
           )}

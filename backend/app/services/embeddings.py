@@ -2,10 +2,12 @@ import asyncio
 import hashlib
 import logging
 import math
-from typing import List
+from typing import List, Tuple
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_EMBED_BATCH_SIZE = 64
 
 
 class EmbeddingService:
@@ -18,6 +20,16 @@ class EmbeddingService:
         if cls._local_model == "fallback":
             return "hash_fallback_128"
         return settings.local_embedding_model
+
+    @classmethod
+    def get_expected_embedding_model_and_dim(cls) -> Tuple[str, int]:
+        if settings.app_mode == "online" and settings.gemini_api_key:
+            expected_dim = 3072 if "001" in settings.online_embedding_model else 0
+            return settings.online_embedding_model, expected_dim
+        if cls._local_model == "fallback":
+            return "hash_fallback_128", 128
+        expected_dim = 384 if "MiniLM" in settings.local_embedding_model else 0
+        return settings.local_embedding_model, expected_dim
 
     @classmethod
     def get_embedding(cls, text: str, task_type: str = "RETRIEVAL_QUERY") -> List[float]:
@@ -87,13 +99,14 @@ class EmbeddingService:
         return await asyncio.to_thread(cls._get_local_embedding, text)
 
     @classmethod
-    async def get_embeddings_batch_async(
+    async def get_embeddings_batch_with_meta_async(
         cls,
         texts: List[str],
         task_type: str = "RETRIEVAL_DOCUMENT",
-    ) -> List[List[float]]:
+        batch_size: int = DEFAULT_EMBED_BATCH_SIZE,
+    ) -> Tuple[List[List[float]], str, int]:
         if not texts:
-            return []
+            return [], cls.get_active_embedding_model(), 0
 
         if settings.app_mode == "online" and settings.gemini_api_key:
             try:
@@ -101,17 +114,38 @@ class EmbeddingService:
                 from google.genai import types
 
                 client = genai.Client(api_key=settings.gemini_api_key)
-                result = await client.aio.models.embed_content(
-                    model=settings.online_embedding_model,
-                    contents=texts,
-                    config=types.EmbedContentConfig(task_type=task_type),
-                )
-                if result.embeddings:
-                    return [list(e.values) for e in result.embeddings]
+                step = max(1, batch_size)
+                all_vectors: List[List[float]] = []
+                for start in range(0, len(texts), step):
+                    batch = texts[start : start + step]
+                    result = await client.aio.models.embed_content(
+                        model=settings.online_embedding_model,
+                        contents=batch,
+                        config=types.EmbedContentConfig(task_type=task_type),
+                    )
+                    if result.embeddings:
+                        all_vectors.extend([list(e.values) for e in result.embeddings])
+                if len(all_vectors) == len(texts) and all_vectors:
+                    dim = len(all_vectors[0]) if all_vectors[0] else 0
+                    return all_vectors, settings.online_embedding_model, dim
             except Exception as e:
                 logger.warning("Gemini async batch embedding failed, falling back to local embeddings: %s", e)
 
-        return await asyncio.to_thread(cls._get_local_embeddings_sync, texts)
+        vectors = await asyncio.to_thread(cls._get_local_embeddings_sync, texts)
+        actual_model = "hash_fallback_128" if cls._local_model == "fallback" else settings.local_embedding_model
+        actual_dim = len(vectors[0]) if vectors and vectors[0] else 0
+        return vectors, actual_model, actual_dim
+
+    @classmethod
+    async def get_embeddings_batch_async(
+        cls,
+        texts: List[str],
+        task_type: str = "RETRIEVAL_DOCUMENT",
+    ) -> List[List[float]]:
+        vectors, _, _ = await cls.get_embeddings_batch_with_meta_async(
+            texts, task_type=task_type
+        )
+        return vectors
 
     @classmethod
     def _get_local_embeddings_sync(cls, texts: List[str]) -> List[List[float]]:

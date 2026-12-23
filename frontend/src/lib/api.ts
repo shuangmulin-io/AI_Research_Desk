@@ -40,6 +40,28 @@ export interface SavedRunSummary {
   metrics?: Partial<RunMetrics>;
 }
 
+export interface EmbeddingStatus {
+  collection_id: string;
+  total_chunks: number;
+  active_mode: "online" | "offline";
+  active_embedding_model: string;
+  active_embedding_dim: number;
+  indexed_models: Record<string, number>;
+  indexed_dims: Record<string, number>;
+  compatible_chunks: number;
+  mismatched_chunks: number;
+  needs_reindex: boolean;
+}
+
+export interface ReindexResult {
+  status: "success" | "empty";
+  collection_id: string;
+  reindexed_chunks: number;
+  embedding_model: string;
+  embedding_dim: number;
+  duration_ms: number;
+}
+
 export interface DocumentItem {
   id: string;
   filename: string;
@@ -72,6 +94,24 @@ export interface EvidenceItem {
   retrieval_method: string;
   retrieval_score: number;
   source_type: "internal_upload" | "external_web";
+}
+
+export interface RunSpan {
+  span_id: string;
+  parent_span_id?: string | null;
+  run_id: string;
+  stage: string;
+  name: string;
+  start_ms: number;
+  end_ms: number;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+  model: string;
+  status: "ok" | "error" | "cancelled";
+  error_message?: string;
+  attributes?: Record<string, any>;
 }
 
 export interface RunMetrics {
@@ -108,6 +148,7 @@ export interface FinalReport {
   single_agent_comparison?: string;
   turn_index?: number;
   suggested_follow_ups?: string[];
+  spans?: RunSpan[];
 }
 
 
@@ -207,6 +248,19 @@ export const api = {
     return fetchJson(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/documents?_t=${Date.now()}`, { cache: "no-store" });
   },
 
+  async getCollectionEmbeddingStatus(collectionId: string): Promise<EmbeddingStatus> {
+    return fetchJson(
+      `${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/embedding-status?_t=${Date.now()}`,
+      { cache: "no-store" }
+    );
+  },
+
+  async reindexCollection(collectionId: string): Promise<ReindexResult> {
+    return fetchJson(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/reindex`, {
+      method: "POST",
+    });
+  },
+
   async deleteDocument(documentId: string): Promise<{ status: string; deleted_document_id: string }> {
     return fetchJson(`${API_BASE_URL}/documents/${encodeURIComponent(documentId)}`, {
       method: "DELETE",
@@ -257,6 +311,12 @@ export const api = {
 
   async getRunReport(runId: string): Promise<FinalReport> {
     return fetchJson(`${API_BASE_URL}/research/runs/${encodeURIComponent(runId)}?_t=${Date.now()}`, { cache: "no-store" });
+  },
+
+  async getRunSpans(runId: string): Promise<{ run_id: string; status: string; spans: RunSpan[] }> {
+    return fetchJson(`${API_BASE_URL}/research/runs/${encodeURIComponent(runId)}/spans?_t=${Date.now()}`, {
+      cache: "no-store",
+    });
   },
 
   async getOllamaStatus(): Promise<{

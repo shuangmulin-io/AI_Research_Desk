@@ -1,13 +1,69 @@
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+import asyncio
+from pathlib import Path
+from typing import Optional
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect, pool
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.core.config import settings
-from app.models.entities import Base
+from app.models.entities import Base  # noqa: F401 (ensures model metadata is registered)
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
+ALEMBIC_INI_PATH = BACKEND_DIR / "alembic.ini"
+ALEMBIC_DIR = BACKEND_DIR / "alembic"
 
 engine = create_async_engine(settings.database_url, echo=False)
 AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
+
+def to_sync_database_url(database_url: str) -> str:
+    """Convert an async SQLAlchemy URL into its synchronous equivalent for Alembic."""
+    if database_url.startswith("sqlite+aiosqlite://"):
+        return "sqlite://" + database_url[len("sqlite+aiosqlite://") :]
+    if database_url.startswith("postgresql+asyncpg://"):
+        return "postgresql://" + database_url[len("postgresql+asyncpg://") :]
+    return database_url
+
+
+def build_alembic_config(database_url: Optional[str] = None) -> Config:
+    """Build an Alembic Config bound to the given (or active settings) database URL."""
+    cfg = Config(str(ALEMBIC_INI_PATH))
+    cfg.set_main_option("script_location", str(ALEMBIC_DIR))
+    sync_url = to_sync_database_url(database_url or settings.database_url)
+    cfg.set_main_option("sqlalchemy.url", sync_url.replace("%", "%%"))
+    cfg.attributes["sqlalchemy_url"] = sync_url
+    cfg.attributes["skip_logging_config"] = True
+    return cfg
+
+
+def run_migrations(database_url: Optional[str] = None) -> None:
+    """Apply Alembic migrations safely, auto-stamping pre-Alembic SQLite databases without data loss."""
+    cfg = build_alembic_config(database_url)
+    sync_url = cfg.attributes["sqlalchemy_url"]
+
+    inspect_engine = create_engine(sync_url, poolclass=pool.NullPool)
+    try:
+        with inspect_engine.connect() as conn:
+            existing_tables = set(inspect(conn).get_table_names())
+    finally:
+        inspect_engine.dispose()
+
+    if "alembic_version" not in existing_tables and "workspaces" in existing_tables:
+        if "collection_memories" in existing_tables:
+            command.stamp(cfg, "0003_add_collection_memories")
+        elif "run_spans" in existing_tables:
+            command.stamp(cfg, "0002_add_run_spans")
+        else:
+            command.stamp(cfg, "0001_initial_v1_schema")
+
+    command.upgrade(cfg, "head")
+
+
 async def init_db():
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    await asyncio.to_thread(run_migrations, settings.database_url)
+
 
 async def get_db():
     async with AsyncSessionLocal() as session:

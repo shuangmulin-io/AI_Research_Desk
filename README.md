@@ -118,6 +118,69 @@ npx tsc --noEmit
 
 *(Note: `test_allow_valid_public_domain` requires DNS access and is expected to fail only inside air-gapped sandboxes.)*
 
+### Running Evaluations
+
+Benchmark retrieval strategies (`bm25`, `vector`, `hybrid`, `hybrid_rerank`) or end-to-end pipeline quality against the committed golden dataset (`backend/evals/dataset/`):
+
+```bash
+cd backend
+
+# Fast retrieval ablation (Recall@K, Precision@K, MRR, Hit Rate) — $0.00 cost
+.\venv\Scripts\python.exe -m evals.run_eval --mode retrieval --top-k 5
+
+# Offline CI smoke mode (deterministic SHA-256 embeddings, zero network)
+.\venv\Scripts\python.exe -m evals.run_eval --mode retrieval --top-k 5 --fallback-embeddings
+
+# End-to-end eval (fact coverage, citation validity, contradiction F1, refusal accuracy)
+.\venv\Scripts\python.exe -m evals.run_eval --mode full --provider offline --model qwen3.5:latest
+.\venv\Scripts\python.exe -m evals.run_eval --mode full --provider online --baseline evals/results/<prev>.json
+```
+
+Scorecards (`.json` and `.md`) are written to `backend/evals/results/` (gitignored).
+
+### Tracing & OpenTelemetry Export
+
+Every research run records per-stage structured spans (`planning`, `retrieval`, `extract`, `verify`, `writing`, plus optional `single_agent` and `url_verify`) with timing offsets, duration, token/cost deltas, model, status, and stage attributes:
+
+- **UI**: View live or historical run traces in the **`Span Waterfall`** tab inside `ExecutionTimeline`.
+- **API**: Fetch persisted spans for any completed, failed, or cancelled run via `GET /api/research/runs/{run_id}/spans`.
+- **Optional OTLP Export**: Set `OTEL_EXPORTER_OTLP_ENDPOINT` (and optional `OTEL_EXPORTER_OTLP_HEADERS`) in `backend/.env` to export OTLP/HTTP JSON traces to Jaeger, Arize Phoenix, Langfuse, or Grafana Tempo (silent no-op when unset).
+
+### Database Migrations (Alembic)
+
+Schema changes are versioned with **Alembic** (`backend/alembic/`). On startup, `init_db()` automatically upgrades the SQLite database to `head` and safely auto-stamps pre-Alembic databases (`0001_initial_v1_schema` / `0002_add_run_spans`) with zero data loss:
+
+```bash
+cd backend
+.\venv\Scripts\python.exe -m alembic current
+.\venv\Scripts\python.exe -m alembic history
+.\venv\Scripts\python.exe -m alembic upgrade head
+.\venv\Scripts\python.exe -m alembic revision --autogenerate -m "describe_change"
+```
+
+### Resilience, Retries & Model Fallback
+
+`LLMClient` wraps every Gemini and Ollama call with exponential backoff + jitter retries on transient errors (`429`, `500`/`502`/`503`/`504`, `RESOURCE_EXHAUSTED`, `UNAVAILABLE`, connect/pool timeouts), per-model circuit breakers (`CLOSED → OPEN → HALF_OPEN`), and configurable fallback models (fail-fast on auth/key/`400`/`ReadTimeout` and never duplicates partial streams):
+
+- Configure via optional env vars in `backend/.env`: `LLM_MAX_RETRIES`, `LLM_RETRY_BASE_DELAY_SECONDS`, `LLM_CIRCUIT_FAILURE_THRESHOLD`, `LLM_CIRCUIT_COOLDOWN_SECONDS`, `ONLINE_FALLBACK_MODELS`, and `ALLOW_OFFLINE_FALLBACK`.
+- Offline mode never falls back to cloud Gemini models.
+- Current breaker states are exposed on `GET /api/health` (`circuit_breakers`), and active fallback details appear in the **Span Waterfall** and **Activity Log**.
+
+### Embedding-Mode Sync & 1-Click Re-index
+
+Switching between **Online (`gemini-embedding-001`, 3072-d)** and **Offline (`all-MiniLM-L6-v2`, 384-d)** detects vector mismatches per collection:
+
+- **UI**: The `Collection Sources` panel displays live vector sync status and a 1-click **`Re-index Collection`** button whenever chunks were indexed with a different embedding model.
+- **API**: `GET /api/collections/{collection_id}/embedding-status` and `POST /api/collections/{collection_id}/reindex` (re-embeds from stored chunks in batches of 64 while preserving page/heading/URL metadata).
+
+### Persistent Verified Fact Store (Shared Memory)
+
+Completed runs automatically persist high-confidence (`supported`, `confidence >= 0.75`), internal-document-backed claims in `collection_memories` (Alembic migration `0003_add_collection_memories`):
+
+- **Safe Reuse**: Relevant prior facts are injected into Stage 1 query planning (`prior_memories_loaded` in **Span Waterfall**), while Stage 3b NLI verification remains strictly anchored to freshly retrieved chunks.
+- **Automatic Invalidation**: Deleting a document immediately purges every memory entry referencing that `document_id`.
+- **API**: `GET /api/collections/{collection_id}/memories`, `DELETE /api/collections/{collection_id}/memories/{memory_id}`, and `DELETE /api/collections/{collection_id}/memories`.
+
 ---
 
 ## Project Structure
@@ -125,6 +188,7 @@ npx tsc --noEmit
 ```text
 AI_Research_Desk/
 ├── backend/
+│   ├── alembic/            # Versioned Alembic database migrations (SQLite batch mode)
 │   ├── app/
 │   │   ├── api/            # FastAPI routes (router.py) & bounded SSE manager (sse.py)
 │   │   ├── core/           # Allowlisted config (.env) & async SQLite setup

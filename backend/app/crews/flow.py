@@ -20,10 +20,19 @@ from app.models.schemas import (
     FinalReport,
     ResearchPlan,
     RunMetrics,
+    RunSpan,
     SourceSummary,
     SubQuestion,
 )
 from app.services.hybrid_search import HybridSearchService
+from app.services.memory import MemoryService
+from app.services.resilience import (
+    LLMTarget,
+    ResilienceOutcome,
+    circuit_registry,
+    execute_with_resilience,
+)
+from app.services.tracing import RunTracer, get_current_span
 from app.services.web_search import WebSearchService
 
 logger = logging.getLogger(__name__)
@@ -292,6 +301,56 @@ class UsageAccumulator:
 _usage_var: contextvars.ContextVar[Optional[UsageAccumulator]] = contextvars.ContextVar(
     "llm_usage", default=None
 )
+_run_emit_var: contextvars.ContextVar[Optional[Callable[[str, Dict[str, Any]], None]]] = (
+    contextvars.ContextVar("llm_run_emit", default=None)
+)
+_run_last_model_var: contextvars.ContextVar[Optional[List[str]]] = contextvars.ContextVar(
+    "llm_run_last_model", default=None
+)
+
+
+def _record_resilience_outcome(outcome: ResilienceOutcome) -> None:
+    span = get_current_span()
+    if span is not None:
+        span.set_model(outcome.model)
+        if outcome.retries > 0:
+            span.set_attribute("retries", int(span.attributes.get("retries", 0)) + outcome.retries)
+        if outcome.fallback_from:
+            span.set_attribute("fallback_from", outcome.fallback_from)
+            span.set_attribute("served_provider", outcome.provider)
+    last_model_holder = _run_last_model_var.get()
+    if last_model_holder is not None:
+        last_model_holder[0] = outcome.model
+
+
+def _emit_llm_fallback(failed: LLMTarget, next_target: LLMTarget, reason: str) -> None:
+    emit = _run_emit_var.get()
+    if emit is not None:
+        emit(
+            "llm_fallback",
+            {
+                "from_model": failed.model,
+                "from_provider": failed.provider,
+                "to_model": next_target.model,
+                "to_provider": next_target.provider,
+                "reason": (reason or "transient error")[:160],
+            },
+        )
+
+
+def _raise_formatted_llm_error(exc: Exception, operation: str, fallback_mode: str) -> None:
+    target: Optional[LLMTarget] = getattr(exc, "_llm_target", None)
+    provider_mode = target.provider if target is not None else fallback_mode
+    if provider_mode == "online":
+        detail = _format_llm_error(exc, "Gemini")
+        logger.warning("Gemini %s error: %s", operation, detail)
+        raise LLMGenerationError(f"Gemini {operation} failed: {detail}") from exc
+    model_name = target.model if target is not None else settings.local_llm_model
+    detail = _format_llm_error(exc, "Ollama")
+    logger.warning("Ollama offline %s error: %s", operation, detail)
+    raise LLMGenerationError(
+        f"Ollama {operation} failed ({model_name} at {settings.ollama_base_url}): {detail}"
+    ) from exc
 
 
 def _ollama_timeout() -> Any:
@@ -386,6 +445,22 @@ class LLMClient:
     @classmethod
     def reset_model_cache(cls) -> None:
         cls._active_model = None
+        circuit_registry.reset()
+
+    @classmethod
+    async def _build_targets(cls, primary_model: Optional[str] = None) -> List[LLMTarget]:
+        if settings.app_mode == "online":
+            chosen = primary_model or await cls.get_supported_gemini_model()
+            targets = [LLMTarget(provider="online", model=chosen)]
+            for fb in settings.online_fallback_models:
+                if fb and fb != chosen:
+                    targets.append(LLMTarget(provider="online", model=fb))
+            if settings.allow_offline_fallback and settings.local_llm_model:
+                targets.append(LLMTarget(provider="offline", model=settings.local_llm_model))
+            return targets
+        if settings.app_mode == "offline":
+            return [LLMTarget(provider="offline", model=settings.local_llm_model)]
+        raise LLMGenerationError(f"Unsupported app_mode: {settings.app_mode}")
 
     @classmethod
     async def get_supported_gemini_model(cls) -> str:
@@ -446,93 +521,152 @@ class LLMClient:
             return resp.json()
 
     @classmethod
+    async def _invoke_gemini_json(
+        cls,
+        model_name: str,
+        prompt: str,
+        schema_class: Any,
+        thinking_level: Optional[str] = None,
+    ) -> Any:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=settings.gemini_api_key)
+        effective_thinking = thinking_level or (
+            "MEDIUM" if schema_class is ClaimLedger else "LOW"
+        )
+        config_kwargs: Dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "response_json_schema": build_strict_json_schema(schema_class),
+        }
+        thinking_cfg = _build_thinking_config(model_name, effective_thinking)
+        if thinking_cfg is not None:
+            config_kwargs["thinking_config"] = thinking_cfg
+
+        response = await client.aio.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(**config_kwargs),
+        )
+        _record_gemini_usage(response)
+        parsed_obj = getattr(response, "parsed", None)
+        if parsed_obj is not None:
+            if isinstance(parsed_obj, schema_class):
+                return parsed_obj
+            return schema_class.model_validate(parsed_obj)
+
+        raw_text = _strip_code_fences(response.text or "")
+        parsed = json.loads(raw_text)
+        return schema_class.model_validate(parsed)
+
+    @classmethod
+    async def _invoke_ollama_json(
+        cls,
+        model_name: str,
+        prompt: str,
+        schema_class: Any,
+    ) -> Any:
+        payload = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "format": build_strict_json_schema(schema_class),
+            "think": False,
+            "stream": False,
+            "options": {"temperature": 0.1, "num_ctx": settings.ollama_num_ctx},
+        }
+        data = await cls._ollama_chat_post(payload)
+        _record_ollama_usage(data)
+        content = _strip_code_fences(data["message"]["content"])
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            if schema_class in (CandidateClaimList, ClaimLedger):
+                recovered = _recover_truncated_claims_json(content)
+                if recovered is not None:
+                    logger.warning(
+                        "Ollama returned truncated %s JSON; recovered %d complete claim(s).",
+                        schema_class.__name__,
+                        len(recovered["claims"]),
+                    )
+                    parsed = recovered
+                else:
+                    raise
+            else:
+                raise
+        return schema_class.model_validate(parsed)
+
+    @classmethod
     async def generate_json(
         cls,
         prompt: str,
         schema_class: Any,
         thinking_level: Optional[str] = None,
     ) -> Any:
-        if settings.app_mode == "online":
-            if not settings.gemini_api_key:
-                raise LLMGenerationError(
-                    "No Gemini API key configured. Add your key in 'API Keys & Models' or switch to 100% Offline mode."
+        if settings.app_mode == "online" and not settings.gemini_api_key:
+            raise LLMGenerationError(
+                "No Gemini API key configured. Add your key in 'API Keys & Models' or switch to 100% Offline mode."
+            )
+        targets = await cls._build_targets()
+
+        async def _invoke(target: LLMTarget) -> Any:
+            if target.provider == "online":
+                return await cls._invoke_gemini_json(
+                    target.model, prompt, schema_class, thinking_level=thinking_level
                 )
-            try:
-                from google import genai
-                from google.genai import types
+            return await cls._invoke_ollama_json(target.model, prompt, schema_class)
 
-                client = genai.Client(api_key=settings.gemini_api_key)
-                chosen_model = await cls.get_supported_gemini_model()
+        try:
+            outcome = await execute_with_resilience(
+                targets=targets,
+                invoke=_invoke,
+                max_retries=settings.llm_max_retries,
+                base_delay_seconds=settings.llm_retry_base_delay_seconds,
+                failure_threshold=settings.llm_circuit_failure_threshold,
+                cooldown_seconds=settings.llm_circuit_cooldown_seconds,
+                on_fallback=_emit_llm_fallback,
+            )
+            _record_resilience_outcome(outcome)
+            return outcome.value
+        except LLMGenerationError:
+            raise
+        except Exception as e:
+            _raise_formatted_llm_error(e, "structured generation", settings.app_mode)
 
-                effective_thinking = thinking_level or (
-                    "MEDIUM" if schema_class is ClaimLedger else "LOW"
-                )
-                config_kwargs: Dict[str, Any] = {
-                    "response_mime_type": "application/json",
-                    "response_json_schema": build_strict_json_schema(schema_class),
-                }
-                thinking_cfg = _build_thinking_config(chosen_model, effective_thinking)
-                if thinking_cfg is not None:
-                    config_kwargs["thinking_config"] = thinking_cfg
+    @classmethod
+    async def _invoke_gemini_text(
+        cls,
+        model_name: str,
+        prompt: str,
+        thinking_level: Optional[str] = "LOW",
+    ) -> str:
+        from google import genai
+        from google.genai import types
 
-                response = await client.aio.models.generate_content(
-                    model=chosen_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(**config_kwargs),
-                )
-                _record_gemini_usage(response)
-                parsed_obj = getattr(response, "parsed", None)
-                if parsed_obj is not None:
-                    if isinstance(parsed_obj, schema_class):
-                        return parsed_obj
-                    return schema_class.model_validate(parsed_obj)
+        client = genai.Client(api_key=settings.gemini_api_key)
+        thinking_cfg = _build_thinking_config(model_name, thinking_level)
+        config = types.GenerateContentConfig(thinking_config=thinking_cfg) if thinking_cfg is not None else None
 
-                raw_text = _strip_code_fences(response.text or "")
-                parsed = json.loads(raw_text)
-                return schema_class.model_validate(parsed)
-            except Exception as e:
-                detail = _format_llm_error(e, "Gemini")
-                logger.warning("Gemini JSON generation error: %s", detail)
-                raise LLMGenerationError(f"Gemini structured generation failed: {detail}") from e
+        response = await client.aio.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=config,
+        )
+        _record_gemini_usage(response)
+        return (response.text or "").strip()
 
-        if settings.app_mode == "offline":
-            try:
-                payload = {
-                    "model": settings.local_llm_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "format": build_strict_json_schema(schema_class),
-                    "think": False,
-                    "stream": False,
-                    "options": {"temperature": 0.1, "num_ctx": settings.ollama_num_ctx},
-                }
-                data = await cls._ollama_chat_post(payload)
-                _record_ollama_usage(data)
-                content = _strip_code_fences(data["message"]["content"])
-                try:
-                    parsed = json.loads(content)
-                except json.JSONDecodeError:
-                    if schema_class in (CandidateClaimList, ClaimLedger):
-                        recovered = _recover_truncated_claims_json(content)
-                        if recovered is not None:
-                            logger.warning(
-                                "Ollama returned truncated %s JSON; recovered %d complete claim(s).",
-                                schema_class.__name__,
-                                len(recovered["claims"]),
-                            )
-                            parsed = recovered
-                        else:
-                            raise
-                    else:
-                        raise
-                return schema_class.model_validate(parsed)
-            except Exception as e:
-                detail = _format_llm_error(e, "Ollama")
-                logger.warning("Ollama offline structured inference error: %s", detail)
-                raise LLMGenerationError(
-                    f"Ollama structured generation failed ({settings.local_llm_model} at {settings.ollama_base_url}): {detail}"
-                ) from e
-
-        raise LLMGenerationError(f"Unsupported app_mode: {settings.app_mode}")
+    @classmethod
+    async def _invoke_ollama_text(cls, model_name: str, prompt: str) -> str:
+        data = await cls._ollama_chat_post(
+            {
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "think": False,
+                "stream": False,
+                "options": {"num_ctx": settings.ollama_num_ctx},
+            }
+        )
+        _record_ollama_usage(data)
+        return data["message"]["content"].strip()
 
     @classmethod
     async def generate_text(
@@ -540,53 +674,121 @@ class LLMClient:
         prompt: str,
         thinking_level: Optional[str] = "LOW",
     ) -> str:
-        if settings.app_mode == "online":
-            if not settings.gemini_api_key:
-                raise LLMGenerationError(
-                    "No Gemini API key configured. Add your key in 'API Keys & Models' or switch to 100% Offline mode."
+        if settings.app_mode == "online" and not settings.gemini_api_key:
+            raise LLMGenerationError(
+                "No Gemini API key configured. Add your key in 'API Keys & Models' or switch to 100% Offline mode."
+            )
+        targets = await cls._build_targets()
+
+        async def _invoke(target: LLMTarget) -> str:
+            if target.provider == "online":
+                return await cls._invoke_gemini_text(
+                    target.model, prompt, thinking_level=thinking_level
                 )
-            try:
-                from google import genai
-                from google.genai import types
+            return await cls._invoke_ollama_text(target.model, prompt)
 
-                client = genai.Client(api_key=settings.gemini_api_key)
-                chosen_model = await cls.get_supported_gemini_model()
-                thinking_cfg = _build_thinking_config(chosen_model, thinking_level)
-                config = types.GenerateContentConfig(thinking_config=thinking_cfg) if thinking_cfg is not None else None
+        try:
+            outcome = await execute_with_resilience(
+                targets=targets,
+                invoke=_invoke,
+                max_retries=settings.llm_max_retries,
+                base_delay_seconds=settings.llm_retry_base_delay_seconds,
+                failure_threshold=settings.llm_circuit_failure_threshold,
+                cooldown_seconds=settings.llm_circuit_cooldown_seconds,
+                on_fallback=_emit_llm_fallback,
+            )
+            _record_resilience_outcome(outcome)
+            return outcome.value
+        except LLMGenerationError:
+            raise
+        except Exception as e:
+            _raise_formatted_llm_error(e, "text generation", settings.app_mode)
 
-                response = await client.aio.models.generate_content(
-                    model=chosen_model,
-                    contents=prompt,
-                    config=config,
-                )
-                _record_gemini_usage(response)
-                return (response.text or "").strip()
-            except Exception as e:
-                detail = _format_llm_error(e, "Gemini")
-                logger.warning("Gemini text generation error: %s", detail)
-                raise LLMGenerationError(f"Gemini text generation failed: {detail}") from e
+    @classmethod
+    async def _invoke_gemini_stream(
+        cls,
+        model_name: str,
+        prompt: str,
+        on_chunk: Optional[Callable[[str], None]] = None,
+        thinking_level: Optional[str] = "LOW",
+    ) -> str:
+        from google import genai
+        from google.genai import types
 
-        if settings.app_mode == "offline":
-            try:
-                data = await cls._ollama_chat_post(
-                    {
-                        "model": settings.local_llm_model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "think": False,
-                        "stream": False,
-                        "options": {"num_ctx": settings.ollama_num_ctx},
-                    }
-                )
-                _record_ollama_usage(data)
-                return data["message"]["content"].strip()
-            except Exception as e:
-                detail = _format_llm_error(e, "Ollama")
-                logger.warning("Ollama offline text inference error: %s", detail)
-                raise LLMGenerationError(
-                    f"Ollama text generation failed ({settings.local_llm_model} at {settings.ollama_base_url}): {detail}"
-                ) from e
+        client = genai.Client(api_key=settings.gemini_api_key)
+        thinking_cfg = _build_thinking_config(model_name, thinking_level)
+        config = types.GenerateContentConfig(thinking_config=thinking_cfg) if thinking_cfg is not None else None
 
-        raise LLMGenerationError(f"Unsupported app_mode: {settings.app_mode}")
+        stream = await client.aio.models.generate_content_stream(
+            model=model_name,
+            contents=prompt,
+            config=config,
+        )
+        parts: List[str] = []
+        last_usage_response = None
+        async for chunk in stream:
+            if getattr(chunk, "usage_metadata", None) is not None:
+                last_usage_response = chunk
+            delta = getattr(chunk, "text", None) or ""
+            if delta:
+                parts.append(delta)
+                if on_chunk:
+                    on_chunk(delta)
+        if last_usage_response is not None:
+            _record_gemini_usage(last_usage_response)
+        return "".join(parts).strip()
+
+    @classmethod
+    async def _invoke_ollama_stream(
+        cls,
+        model_name: str,
+        prompt: str,
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        import httpx
+
+        parts: List[str] = []
+        url = f"{settings.ollama_base_url.rstrip('/')}/api/chat"
+        payload: Dict[str, Any] = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "think": False,
+            "stream": True,
+            "options": {"num_ctx": settings.ollama_num_ctx},
+        }
+        async with httpx.AsyncClient(timeout=_ollama_timeout(), trust_env=False) as client:
+            async with client.stream("POST", url, json=payload) as resp:
+                if resp.status_code == 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="ignore").lower()
+                    if "think" in err_body:
+                        payload_no_think = {k: v for k, v in payload.items() if k != "think"}
+                        async with client.stream("POST", url, json=payload_no_think) as retry_resp:
+                            retry_resp.raise_for_status()
+                            async for line in retry_resp.aiter_lines():
+                                if not line.strip():
+                                    continue
+                                data = json.loads(line)
+                                delta = data.get("message", {}).get("content", "") or ""
+                                if delta:
+                                    parts.append(delta)
+                                    if on_chunk:
+                                        on_chunk(delta)
+                                if data.get("done"):
+                                    _record_ollama_usage(data)
+                        return "".join(parts).strip()
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.strip():
+                        continue
+                    data = json.loads(line)
+                    delta = data.get("message", {}).get("content", "") or ""
+                    if delta:
+                        parts.append(delta)
+                        if on_chunk:
+                            on_chunk(delta)
+                    if data.get("done"):
+                        _record_ollama_usage(data)
+        return "".join(parts).strip()
 
     @classmethod
     async def generate_text_stream(
@@ -595,97 +797,44 @@ class LLMClient:
         on_chunk: Optional[Callable[[str], None]] = None,
         thinking_level: Optional[str] = "LOW",
     ) -> str:
-        if settings.app_mode == "online":
-            if not settings.gemini_api_key:
-                raise LLMGenerationError(
-                    "No Gemini API key configured. Add your key in 'API Keys & Models' or switch to 100% Offline mode."
+        if settings.app_mode == "online" and not settings.gemini_api_key:
+            raise LLMGenerationError(
+                "No Gemini API key configured. Add your key in 'API Keys & Models' or switch to 100% Offline mode."
+            )
+        targets = await cls._build_targets()
+        emitted_any = False
+
+        def _guarded_on_chunk(delta: str) -> None:
+            nonlocal emitted_any
+            if delta:
+                emitted_any = True
+                if on_chunk:
+                    on_chunk(delta)
+
+        async def _invoke(target: LLMTarget) -> str:
+            if target.provider == "online":
+                return await cls._invoke_gemini_stream(
+                    target.model, prompt, on_chunk=_guarded_on_chunk, thinking_level=thinking_level
                 )
-            try:
-                from google import genai
-                from google.genai import types
+            return await cls._invoke_ollama_stream(target.model, prompt, on_chunk=_guarded_on_chunk)
 
-                client = genai.Client(api_key=settings.gemini_api_key)
-                chosen_model = await cls.get_supported_gemini_model()
-                thinking_cfg = _build_thinking_config(chosen_model, thinking_level)
-                config = types.GenerateContentConfig(thinking_config=thinking_cfg) if thinking_cfg is not None else None
-
-                stream = await client.aio.models.generate_content_stream(
-                    model=chosen_model,
-                    contents=prompt,
-                    config=config,
-                )
-                parts: List[str] = []
-                last_usage_response = None
-                async for chunk in stream:
-                    if getattr(chunk, "usage_metadata", None) is not None:
-                        last_usage_response = chunk
-                    delta = getattr(chunk, "text", None) or ""
-                    if delta:
-                        parts.append(delta)
-                        if on_chunk:
-                            on_chunk(delta)
-                if last_usage_response is not None:
-                    _record_gemini_usage(last_usage_response)
-                return "".join(parts).strip()
-            except Exception as e:
-                detail = _format_llm_error(e, "Gemini")
-                logger.warning("Gemini streaming text generation error: %s", detail)
-                raise LLMGenerationError(f"Gemini text streaming failed: {detail}") from e
-
-        if settings.app_mode == "offline":
-            try:
-                import httpx
-
-                parts = []
-                url = f"{settings.ollama_base_url.rstrip('/')}/api/chat"
-                payload: Dict[str, Any] = {
-                    "model": settings.local_llm_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "think": False,
-                    "stream": True,
-                    "options": {"num_ctx": settings.ollama_num_ctx},
-                }
-                async with httpx.AsyncClient(timeout=_ollama_timeout(), trust_env=False) as client:
-                    async with client.stream("POST", url, json=payload) as resp:
-                        if resp.status_code == 400:
-                            err_body = (await resp.aread()).decode("utf-8", errors="ignore").lower()
-                            if "think" in err_body:
-                                payload_no_think = {k: v for k, v in payload.items() if k != "think"}
-                                async with client.stream("POST", url, json=payload_no_think) as retry_resp:
-                                    retry_resp.raise_for_status()
-                                    async for line in retry_resp.aiter_lines():
-                                        if not line.strip():
-                                            continue
-                                        data = json.loads(line)
-                                        delta = data.get("message", {}).get("content", "") or ""
-                                        if delta:
-                                            parts.append(delta)
-                                            if on_chunk:
-                                                on_chunk(delta)
-                                        if data.get("done"):
-                                            _record_ollama_usage(data)
-                                return "".join(parts).strip()
-                        resp.raise_for_status()
-                        async for line in resp.aiter_lines():
-                            if not line.strip():
-                                continue
-                            data = json.loads(line)
-                            delta = data.get("message", {}).get("content", "") or ""
-                            if delta:
-                                parts.append(delta)
-                                if on_chunk:
-                                    on_chunk(delta)
-                            if data.get("done"):
-                                _record_ollama_usage(data)
-                return "".join(parts).strip()
-            except Exception as e:
-                detail = _format_llm_error(e, "Ollama")
-                logger.warning("Ollama offline streaming inference error: %s", detail)
-                raise LLMGenerationError(
-                    f"Ollama text streaming failed ({settings.local_llm_model} at {settings.ollama_base_url}): {detail}"
-                ) from e
-
-        raise LLMGenerationError(f"Unsupported app_mode: {settings.app_mode}")
+        try:
+            outcome = await execute_with_resilience(
+                targets=targets,
+                invoke=_invoke,
+                max_retries=settings.llm_max_retries,
+                base_delay_seconds=settings.llm_retry_base_delay_seconds,
+                failure_threshold=settings.llm_circuit_failure_threshold,
+                cooldown_seconds=settings.llm_circuit_cooldown_seconds,
+                can_retry_after_error=lambda: not emitted_any,
+                on_fallback=_emit_llm_fallback,
+            )
+            _record_resilience_outcome(outcome)
+            return outcome.value
+        except LLMGenerationError:
+            raise
+        except Exception as e:
+            _raise_formatted_llm_error(e, "text streaming", settings.app_mode)
 
 
 class ResearchFlowOrchestrator:
@@ -703,15 +852,36 @@ class ResearchFlowOrchestrator:
         event_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         run_id: Optional[str] = None,
         mode: str = "detailed",
+        trace_out: Optional[Dict[str, Any]] = None,
     ) -> FinalReport:
         start_time = time.time()
         run_id = run_id or f"run_{uuid.uuid4().hex[:16]}"
         usage = UsageAccumulator()
         usage_token = _usage_var.set(usage)
+        last_model_holder: List[str] = [""]
+        last_model_token = _run_last_model_var.set(last_model_holder)
 
         def emit(event_type: str, data: Dict[str, Any]):
             if event_callback:
                 event_callback(event_type, data)
+
+        emit_token = _run_emit_var.set(emit)
+
+        default_model = (
+            settings.online_llm_model
+            if settings.app_mode == "online"
+            else settings.local_llm_model
+        )
+        tracer = RunTracer(
+            run_id=run_id,
+            usage_getter=lambda: (usage.input_tokens, usage.output_tokens),
+            cost_estimator=estimate_token_cost,
+            default_model=default_model,
+            execution_mode=settings.app_mode,
+            emit_callback=emit,
+        )
+        if trace_out is not None:
+            trace_out["tracer"] = tracer
 
         try:
             history_context = ""
@@ -726,6 +896,23 @@ class ResearchFlowOrchestrator:
                     "</untrusted_conversation_history>\n\n"
                 )
 
+            prior_memories = await MemoryService.retrieve_relevant_memories(
+                self.session, collection_id, question, limit=6
+            )
+            memory_context = ""
+            if prior_memories:
+                safe_mem_lines = "\n".join(
+                    f"- {_escape_evidence_tags(m['fact_text'])} (confidence={m['confidence']:.2f}, hits={m['hit_count']})"
+                    for m in prior_memories
+                )
+                memory_context = (
+                    "<untrusted_prior_verified_memories>\n"
+                    f"{safe_mem_lines}\n"
+                    "</untrusted_prior_verified_memories>\n"
+                    "(Use these prior verified findings only as hints to formulate sharper search queries; "
+                    "all claims will still be freshly verified against retrieved passages.)\n\n"
+                )
+
             emit(
                 "planning_started",
                 {
@@ -738,7 +925,7 @@ class ResearchFlowOrchestrator:
             plan_prompt = f"""You are a Lead Research Planner.
 Analyze the user's research inquiry and create a structured research plan with 2-3 focused subquestions and targeted search queries.
 
-{history_context}Current Question: {question}
+{history_context}{memory_context}Current Question: {question}
 
 Output strictly valid JSON matching this schema:
 {{
@@ -756,54 +943,91 @@ Output strictly valid JSON matching this schema:
 }}
 """
 
-            plan: ResearchPlan = await LLMClient.generate_json(plan_prompt, ResearchPlan)
+            async with tracer.span(
+                "planning",
+                "Query Strategy & Decomposition",
+                attributes={
+                    "mode": mode,
+                    "turn_index": turn_index,
+                    "prior_memories_loaded": len(prior_memories),
+                },
+            ) as sp_plan:
+                plan: ResearchPlan = await LLMClient.generate_json(plan_prompt, ResearchPlan)
+                sp_plan.set_attributes(
+                    {
+                        "subquestions_count": len(plan.subquestions),
+                        "search_queries_count": sum(
+                            len(sq.search_queries or []) for sq in plan.subquestions
+                        ),
+                    }
+                )
             emit("planning_completed", {"plan": plan.model_dump()})
 
             emit("retrieval_started", {"subquestions_count": len(plan.subquestions)})
-            internal_queries: List[str] = []
-            for sq in plan.subquestions:
-                if sq.search_queries:
-                    internal_queries.extend(sq.search_queries)
-                else:
-                    internal_queries.append(sq.text)
-
-            stripped_question = question.strip()
-            if stripped_question and stripped_question not in internal_queries:
-                internal_queries.append(stripped_question)
-
-            retrieval_top_k = 8 if settings.app_mode == "offline" else 16
-            tasks = [
-                HybridSearchService.search_multi_queries(
-                    self.session, collection_id, internal_queries, top_k=retrieval_top_k
-                )
-            ]
-
-            if enable_web_search:
+            async with tracer.span(
+                "retrieval",
+                "Hybrid Retrieval (BM25 + Vector + Rerank)",
+                model="",
+                attributes={"web_search_enabled": enable_web_search},
+            ) as sp_ret:
+                internal_queries: List[str] = []
                 for sq in plan.subquestions:
-                    tasks.append(WebSearchService.search(sq.text, max_results=3))
+                    if sq.search_queries:
+                        internal_queries.extend(sq.search_queries)
+                    else:
+                        internal_queries.append(sq.text)
 
-            retrieval_results = await asyncio.gather(*tasks, return_exceptions=True)
+                stripped_question = question.strip()
+                if stripped_question and stripped_question not in internal_queries:
+                    internal_queries.append(stripped_question)
 
-            all_evidence: List[EvidenceItem] = []
-            seen_passages = set()
-            internal_counter = 0
-            web_counter = 0
+                retrieval_top_k = 8 if settings.app_mode == "offline" else 16
+                sp_ret.set_attributes(
+                    {
+                        "queries_count": len(internal_queries),
+                        "top_k": retrieval_top_k,
+                    }
+                )
+                tasks = [
+                    HybridSearchService.search_multi_queries(
+                        self.session, collection_id, internal_queries, top_k=retrieval_top_k
+                    )
+                ]
 
-            for res in retrieval_results:
-                if isinstance(res, Exception):
-                    logger.warning("Retrieval task failed: %s", res)
-                    continue
-                if isinstance(res, list):
-                    for item in res:
-                        if item.passage not in seen_passages:
-                            seen_passages.add(item.passage)
-                            if item.source_type == "external_web":
-                                web_counter += 1
-                                unique_id = f"web_ev_{web_counter:03d}"
-                            else:
-                                internal_counter += 1
-                                unique_id = f"ev_{internal_counter:03d}"
-                            all_evidence.append(item.model_copy(update={"evidence_id": unique_id}))
+                if enable_web_search:
+                    for sq in plan.subquestions:
+                        tasks.append(WebSearchService.search(sq.text, max_results=3))
+
+                retrieval_results = await asyncio.gather(*tasks, return_exceptions=True)
+
+                all_evidence: List[EvidenceItem] = []
+                seen_passages = set()
+                internal_counter = 0
+                web_counter = 0
+
+                for res in retrieval_results:
+                    if isinstance(res, Exception):
+                        logger.warning("Retrieval task failed: %s", res)
+                        continue
+                    if isinstance(res, list):
+                        for item in res:
+                            if item.passage not in seen_passages:
+                                seen_passages.add(item.passage)
+                                if item.source_type == "external_web":
+                                    web_counter += 1
+                                    unique_id = f"web_ev_{web_counter:03d}"
+                                else:
+                                    internal_counter += 1
+                                    unique_id = f"ev_{internal_counter:03d}"
+                                all_evidence.append(item.model_copy(update={"evidence_id": unique_id}))
+
+                sp_ret.set_attributes(
+                    {
+                        "evidence_count": len(all_evidence),
+                        "internal_evidence_count": internal_counter,
+                        "web_evidence_count": web_counter,
+                    }
+                )
 
             emit(
                 "retrieval_completed",
@@ -869,18 +1093,29 @@ Output strictly valid JSON matching this schema (at most {max_claims} concise at
   ]
 }}
 """
-                candidate_list: CandidateClaimList = await LLMClient.generate_json(
-                    extract_prompt, CandidateClaimList
-                )
-                normalized_candidates: List[CandidateClaim] = []
-                seen_cand_ids: Set[str] = set()
-                for idx, cand in enumerate(candidate_list.claims[:max_claims], start=1):
-                    raw_cid = _normalize_claim_id(cand.claim_id or "")
-                    if not re.fullmatch(r"clm_\d{3}", raw_cid) or raw_cid in seen_cand_ids:
-                        raw_cid = f"clm_{idx:03d}"
-                    seen_cand_ids.add(raw_cid)
-                    normalized_candidates.append(cand.model_copy(update={"claim_id": raw_cid}))
-                candidate_claims = normalized_candidates
+                async with tracer.span(
+                    "extract",
+                    "Stage 3a: Candidate Claim Extraction",
+                    attributes={"max_claims": max_claims, "evidence_count": len(all_evidence)},
+                ) as sp_extract:
+                    candidate_list: CandidateClaimList = await LLMClient.generate_json(
+                        extract_prompt, CandidateClaimList
+                    )
+                    normalized_candidates: List[CandidateClaim] = []
+                    seen_cand_ids: Set[str] = set()
+                    for idx, cand in enumerate(candidate_list.claims[:max_claims], start=1):
+                        raw_cid = _normalize_claim_id(cand.claim_id or "")
+                        if not re.fullmatch(r"clm_\d{3}", raw_cid) or raw_cid in seen_cand_ids:
+                            raw_cid = f"clm_{idx:03d}"
+                        seen_cand_ids.add(raw_cid)
+                        normalized_candidates.append(cand.model_copy(update={"claim_id": raw_cid}))
+                    candidate_claims = normalized_candidates
+                    sp_extract.set_attributes(
+                        {
+                            "raw_extracted_count": len(candidate_list.claims),
+                            "candidate_claims_count": len(candidate_claims),
+                        }
+                    )
 
                 if not candidate_claims:
                     claims = [
@@ -950,32 +1185,46 @@ Output strictly valid JSON matching this schema:
   ]
 }}
 """
-                    ledger: ClaimLedger = await LLMClient.generate_json(verify_prompt, ClaimLedger)
-                    logger.info(
-                        "Run %s: extracted %d candidate claims (kept %d) -> verified %d claims",
-                        run_id,
-                        len(candidate_list.claims),
-                        len(candidate_claims),
-                        len(ledger.claims),
-                    )
-                    # Deterministic safeguard: retain any extracted candidate claim dropped by the verifier pass
-                    merged_claims = list(ledger.claims)
-                    seen_claim_ids = {_normalize_claim_id(c.claim_id) for c in merged_claims}
-                    for cand in candidate_claims:
-                        if _normalize_claim_id(cand.claim_id) not in seen_claim_ids:
-                            merged_claims.append(
-                                ClaimItem(
-                                    claim_id=cand.claim_id,
-                                    text=cand.text,
-                                    claim_type=cand.claim_type,
-                                    evidence_ids=list(cand.evidence_ids),
-                                    support_status="partially_supported",
-                                    confidence=0.5,
-                                    verification_notes="Retained from analyst extraction (omitted by verifier pass).",
+                    async with tracer.span(
+                        "verify",
+                        "Stage 3b: Adversarial NLI Verification",
+                        attributes={"candidate_claims_count": len(candidate_claims)},
+                    ) as sp_verify:
+                        ledger: ClaimLedger = await LLMClient.generate_json(verify_prompt, ClaimLedger)
+                        logger.info(
+                            "Run %s: extracted %d candidate claims (kept %d) -> verified %d claims",
+                            run_id,
+                            len(candidate_list.claims),
+                            len(candidate_claims),
+                            len(ledger.claims),
+                        )
+                        # Deterministic safeguard: retain any extracted candidate claim dropped by the verifier pass
+                        merged_claims = list(ledger.claims)
+                        seen_claim_ids = {_normalize_claim_id(c.claim_id) for c in merged_claims}
+                        for cand in candidate_claims:
+                            if _normalize_claim_id(cand.claim_id) not in seen_claim_ids:
+                                merged_claims.append(
+                                    ClaimItem(
+                                        claim_id=cand.claim_id,
+                                        text=cand.text,
+                                        claim_type=cand.claim_type,
+                                        evidence_ids=list(cand.evidence_ids),
+                                        support_status="partially_supported",
+                                        confidence=0.5,
+                                        verification_notes="Retained from analyst extraction (omitted by verifier pass).",
+                                    )
                                 )
-                            )
-                            seen_claim_ids.add(_normalize_claim_id(cand.claim_id))
-                    claims = enforce_claim_citation_gate(merged_claims, valid_evidence_ids)
+                                seen_claim_ids.add(_normalize_claim_id(cand.claim_id))
+                        claims = enforce_claim_citation_gate(merged_claims, valid_evidence_ids)
+                        sp_verify.set_attributes(
+                            {
+                                "verified_claims_count": len(claims),
+                                "supported_count": sum(1 for c in claims if c.support_status == "supported"),
+                                "partially_supported_count": sum(1 for c in claims if c.support_status == "partially_supported"),
+                                "contradicted_count": sum(1 for c in claims if c.support_status == "contradicted"),
+                                "unsupported_count": sum(1 for c in claims if c.support_status == "unsupported"),
+                            }
+                        )
 
             emit("verification_completed", {"claims": [c.model_dump() for c in claims]})
 
@@ -1016,17 +1265,28 @@ Raw Evidence Context:
 {format_evidence_xml_bounded(all_evidence, max_chars=6000)}
 """
 
-            if event_callback is not None:
-                raw_report_markdown = await LLMClient.generate_text_stream(
-                    writing_prompt,
-                    on_chunk=lambda delta: emit("report_delta", {"delta": delta}),
+            async with tracer.span(
+                "writing",
+                "Grounded Dossier Synthesis & Quality Gate",
+                attributes={"mode": mode, "approved_claims_count": len(verified_claims)},
+            ) as sp_write:
+                if event_callback is not None:
+                    raw_report_markdown = await LLMClient.generate_text_stream(
+                        writing_prompt,
+                        on_chunk=lambda delta: emit("report_delta", {"delta": delta}),
+                    )
+                else:
+                    raw_report_markdown = await LLMClient.generate_text(writing_prompt)
+                valid_claim_ids = {c.claim_id for c in claims}
+                report_markdown, stripped_citations = enforce_report_citation_gate(
+                    raw_report_markdown, valid_claim_ids
                 )
-            else:
-                raw_report_markdown = await LLMClient.generate_text(writing_prompt)
-            valid_claim_ids = {c.claim_id for c in claims}
-            report_markdown, stripped_citations = enforce_report_citation_gate(
-                raw_report_markdown, valid_claim_ids
-            )
+                sp_write.set_attributes(
+                    {
+                        "stripped_citations_count": len(stripped_citations),
+                        "report_chars": len(report_markdown),
+                    }
+                )
 
             limitations = ["Analysis is bounded by the indexed documents in the active collection."]
             if stripped_citations:
@@ -1051,7 +1311,13 @@ Raw Evidence Context:
                     f"Answer this question directly based on your training knowledge and these snippets: {question}\n\n"
                     f"{format_evidence_xml_bounded(all_evidence, max_chars=1500)}"
                 )
-                single_agent_comparison = await LLMClient.generate_text(single_agent_prompt)
+                async with tracer.span(
+                    "single_agent",
+                    "Single-Agent Baseline Benchmark",
+                    attributes={"evidence_count": len(all_evidence)},
+                ) as sp_single:
+                    single_agent_comparison = await LLMClient.generate_text(single_agent_prompt)
+                    sp_single.set_attribute("response_chars", len(single_agent_comparison or ""))
 
             duration_ms = int((time.time() - start_time) * 1000)
 
@@ -1063,9 +1329,12 @@ Raw Evidence Context:
                 output_tokens = len(report_markdown.split()) * 2
 
             model_used = (
-                await LLMClient.get_supported_gemini_model()
-                if settings.app_mode == "online"
-                else settings.local_llm_model
+                last_model_holder[0]
+                or (
+                    await LLMClient.get_supported_gemini_model()
+                    if settings.app_mode == "online"
+                    else settings.local_llm_model
+                )
             )
 
             cost_usd = 0.0
@@ -1092,12 +1361,21 @@ Raw Evidence Context:
             ))
             url_verified_map: Dict[str, bool] = {}
             if unique_web_urls:
-                verifications = await asyncio.gather(
-                    *(WebSearchService.verify_url(u) for u in unique_web_urls),
-                    return_exceptions=True,
-                )
-                for url, status in zip(unique_web_urls, verifications):
-                    url_verified_map[url] = status is True
+                async with tracer.span(
+                    "url_verify",
+                    "External Web URL Verification",
+                    model="",
+                    attributes={"urls_checked": len(unique_web_urls)},
+                ) as sp_urls:
+                    verifications = await asyncio.gather(
+                        *(WebSearchService.verify_url(u) for u in unique_web_urls),
+                        return_exceptions=True,
+                    )
+                    for url, status in zip(unique_web_urls, verifications):
+                        url_verified_map[url] = status is True
+                    sp_urls.set_attribute(
+                        "urls_verified", sum(1 for ok in url_verified_map.values() if ok)
+                    )
 
             # Aggregate sources by source_id with accurate chunk counts
             sources_by_id: Dict[str, SourceSummary] = {}
@@ -1150,9 +1428,12 @@ Raw Evidence Context:
                 single_agent_comparison=single_agent_comparison,
                 turn_index=turn_index,
                 suggested_follow_ups=suggested_follow_ups,
+                spans=list(tracer.spans),
             )
 
             emit("run_completed", {"report": final_report.model_dump()})
             return final_report
         finally:
+            _run_emit_var.reset(emit_token)
+            _run_last_model_var.reset(last_model_token)
             _usage_var.reset(usage_token)

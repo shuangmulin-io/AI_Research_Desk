@@ -68,7 +68,26 @@ class ClaimLedger(BaseModel):
         description="Complete audited list containing one verified ClaimItem for every input candidate claim (never drop or collapse claims).",
     )
 
-# 4. Metrics & Source Provenance
+# 4. Metrics, Tracing & Source Provenance
+SpanStatus = Literal["ok", "error", "cancelled"]
+
+class RunSpan(BaseModel):
+    span_id: str
+    parent_span_id: Optional[str] = None
+    run_id: str
+    stage: str
+    name: str
+    start_ms: int = 0
+    end_ms: int = 0
+    duration_ms: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    model: str = ""
+    status: SpanStatus = "ok"
+    error_message: str = ""
+    attributes: Dict[str, Any] = Field(default_factory=dict)
+
 class RunMetrics(BaseModel):
     duration_ms: int = 0
     input_tokens: int = 0
@@ -86,6 +105,20 @@ class SourceSummary(BaseModel):
     chunk_count: int = 0
     is_verified: bool = True
 
+class CollectionMemoryItem(BaseModel):
+    id: str
+    collection_id: str
+    source_run_id: Optional[str] = None
+    fact_text: str
+    claim_type: str = "source_fact"
+    confidence: float = 1.0
+    verification_notes: str = ""
+    source_document_ids: List[str] = Field(default_factory=list)
+    source_locators: List[str] = Field(default_factory=list)
+    hit_count: int = 1
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
 # 5. Final Report Schema (PRD §11 & §8.5)
 class FinalReport(BaseModel):
     run_id: str
@@ -102,6 +135,7 @@ class FinalReport(BaseModel):
     single_agent_comparison: Optional[str] = Field(default=None, description="Baseline single-agent RAG answer for comparison")
     turn_index: int = Field(default=1, description="Conversation turn index in multi-turn thread")
     suggested_follow_ups: List[str] = Field(default_factory=list)
+    spans: List[RunSpan] = Field(default_factory=list)
 
 
 

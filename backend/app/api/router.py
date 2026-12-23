@@ -8,6 +8,7 @@ import httpx
 import os
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from html.parser import HTMLParser
@@ -17,19 +18,23 @@ from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, update
 
 
 from app.core.database import get_db, AsyncSessionLocal
 from app.core.config import settings
 from app.models.entities import (
-    WorkspaceEntity, CollectionEntity, DocumentEntity, ChunkEntity, ResearchRunEntity
+    WorkspaceEntity, CollectionEntity, DocumentEntity, ChunkEntity,
+    ResearchRunEntity, RunSpanEntity, CollectionMemoryEntity
 )
 from app.models.schemas import (
-    CreateWorkspaceRequest, CreateCollectionRequest, ResearchRunRequest, FinalReport
+    CreateWorkspaceRequest, CreateCollectionRequest, ResearchRunRequest, FinalReport, RunSpan
 )
 from app.services.ingestion import DocumentIngestionService
 from app.services.embeddings import EmbeddingService
+from app.services.memory import MemoryService
+from app.services.resilience import circuit_registry
+from app.services.tracing import export_spans_otlp
 from app.services.web_search import WebSearchService
 from app.crews.flow import ResearchFlowOrchestrator, LLMClient, LLMGenerationError
 from app.api.sse import sse_manager, TERMINAL_EVENTS
@@ -217,10 +222,9 @@ async def upload_document(
         )
 
         chunk_texts = [c.text for c in chunks]
-        embeddings = await EmbeddingService.get_embeddings_batch_async(
+        embeddings, active_emb_model, active_emb_dim = await EmbeddingService.get_embeddings_batch_with_meta_async(
             chunk_texts, task_type="RETRIEVAL_DOCUMENT"
         )
-        active_emb_model = EmbeddingService.get_active_embedding_model()
 
         doc_entity = DocumentEntity(
             id=file_id,
@@ -240,7 +244,7 @@ async def upload_document(
                 "heading": c.metadata.get("heading"),
                 "embedding": chunk_emb,
                 "embedding_model": active_emb_model,
-                "embedding_dim": len(chunk_emb),
+                "embedding_dim": len(chunk_emb) or active_emb_dim,
             }
             chunk_entity = ChunkEntity(
                 id=f"{file_id}_chk_{c.chunk_index:03d}",
@@ -337,10 +341,9 @@ async def ingest_url_document(
     doc_id = str(uuid.uuid4())
     chunks, word_count = DocumentIngestionService.chunk_web_text(extracted_text, page_title, clean_url)
     chunk_texts = [c.text for c in chunks]
-    embeddings = await EmbeddingService.get_embeddings_batch_async(
+    embeddings, active_emb_model, active_emb_dim = await EmbeddingService.get_embeddings_batch_with_meta_async(
         chunk_texts, task_type="RETRIEVAL_DOCUMENT"
     )
-    active_emb_model = EmbeddingService.get_active_embedding_model()
 
     doc_entity = DocumentEntity(
         id=doc_id,
@@ -360,7 +363,7 @@ async def ingest_url_document(
             "title": page_title,
             "embedding": chunk_emb,
             "embedding_model": active_emb_model,
-            "embedding_dim": len(chunk_emb),
+            "embedding_dim": len(chunk_emb) or active_emb_dim,
         }
         db.add(
             ChunkEntity(
@@ -401,6 +404,120 @@ async def list_documents(collection_id: str, db: AsyncSession = Depends(get_db))
     } for d in docs]
 
 
+@api_router.get("/collections/{collection_id}/embedding-status")
+async def get_collection_embedding_status(
+    collection_id: str, db: AsyncSession = Depends(get_db)
+):
+    col_res = await db.execute(
+        select(CollectionEntity).where(CollectionEntity.id == collection_id)
+    )
+    if not col_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Collection not found")
+
+    rows = (
+        await db.execute(
+            select(ChunkEntity.metadata_json).where(
+                ChunkEntity.collection_id == collection_id
+            )
+        )
+    ).scalars().all()
+
+    active_model, expected_dim = EmbeddingService.get_expected_embedding_model_and_dim()
+    indexed_models: Dict[str, int] = {}
+    indexed_dims: Dict[str, int] = {}
+    compatible_chunks = 0
+
+    for raw_meta in rows:
+        try:
+            meta = json.loads(raw_meta or "{}")
+        except Exception:
+            meta = {}
+        emb = meta.get("embedding") or []
+        stored_model = str(meta.get("embedding_model") or "unknown")
+        stored_dim = len(emb) if emb else int(meta.get("embedding_dim") or 0)
+
+        indexed_models[stored_model] = indexed_models.get(stored_model, 0) + 1
+        dim_key = str(stored_dim)
+        indexed_dims[dim_key] = indexed_dims.get(dim_key, 0) + 1
+
+        if (
+            emb
+            and stored_model == active_model
+            and (expected_dim == 0 or len(emb) == expected_dim)
+        ):
+            compatible_chunks += 1
+
+    total_chunks = len(rows)
+    mismatched_chunks = total_chunks - compatible_chunks
+    return {
+        "collection_id": collection_id,
+        "total_chunks": total_chunks,
+        "active_mode": settings.app_mode,
+        "active_embedding_model": active_model,
+        "active_embedding_dim": expected_dim,
+        "indexed_models": indexed_models,
+        "indexed_dims": indexed_dims,
+        "compatible_chunks": compatible_chunks,
+        "mismatched_chunks": mismatched_chunks,
+        "needs_reindex": total_chunks > 0 and mismatched_chunks > 0,
+    }
+
+
+@api_router.post("/collections/{collection_id}/reindex")
+async def reindex_collection(collection_id: str, db: AsyncSession = Depends(get_db)):
+    col_res = await db.execute(
+        select(CollectionEntity).where(CollectionEntity.id == collection_id)
+    )
+    if not col_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Collection not found")
+
+    t0 = time.perf_counter()
+    stmt = (
+        select(ChunkEntity)
+        .where(ChunkEntity.collection_id == collection_id)
+        .order_by(ChunkEntity.document_id.asc(), ChunkEntity.chunk_index.asc())
+    )
+    chunks = (await db.execute(stmt)).scalars().all()
+    if not chunks:
+        return {
+            "status": "empty",
+            "collection_id": collection_id,
+            "reindexed_chunks": 0,
+            "embedding_model": EmbeddingService.get_active_embedding_model(),
+            "embedding_dim": 0,
+            "duration_ms": 0,
+        }
+
+    chunk_texts = [c.text for c in chunks]
+    embeddings, actual_model, actual_dim = (
+        await EmbeddingService.get_embeddings_batch_with_meta_async(
+            chunk_texts, task_type="RETRIEVAL_DOCUMENT"
+        )
+    )
+
+    for idx, chunk in enumerate(chunks):
+        vec = embeddings[idx] if idx < len(embeddings) else []
+        try:
+            meta = json.loads(chunk.metadata_json or "{}")
+        except Exception:
+            meta = {}
+        meta["embedding"] = vec
+        meta["embedding_model"] = actual_model
+        meta["embedding_dim"] = len(vec) or actual_dim
+        chunk.metadata_json = json.dumps(meta)
+
+    await db.commit()
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+    return {
+        "status": "success",
+        "collection_id": collection_id,
+        "reindexed_chunks": len(chunks),
+        "embedding_model": actual_model,
+        "embedding_dim": actual_dim,
+        "duration_ms": duration_ms,
+    }
+
+
 @api_router.delete("/documents/{document_id}")
 async def delete_document(document_id: str, db: AsyncSession = Depends(get_db)):
     stmt = select(DocumentEntity).where(DocumentEntity.id == document_id)
@@ -420,10 +537,132 @@ async def delete_document(document_id: str, db: AsyncSession = Depends(get_db)):
         except Exception as e:
             logger.warning(f"Failed to remove uploaded file {doc.id}_{doc.filename}: {e}")
 
+    invalidated_memories = await MemoryService.invalidate_for_document(
+        db, doc.collection_id, document_id
+    )
     await db.delete(doc)
     await db.commit()
-    return {"status": "success", "deleted_document_id": document_id}
+    return {
+        "status": "success",
+        "deleted_document_id": document_id,
+        "invalidated_memories": invalidated_memories,
+    }
 
+
+@api_router.get("/collections/{collection_id}/memories")
+async def list_collection_memories(
+    collection_id: str,
+    limit: int = Query(100, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    col_res = await db.execute(
+        select(CollectionEntity).where(CollectionEntity.id == collection_id)
+    )
+    if not col_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Collection not found")
+    items = await MemoryService.list_memories(db, collection_id, limit=limit)
+    return {
+        "collection_id": collection_id,
+        "count": len(items),
+        "memories": items,
+    }
+
+
+@api_router.delete("/collections/{collection_id}/memories/{memory_id}")
+async def delete_collection_memory(
+    collection_id: str,
+    memory_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    deleted = await MemoryService.delete_memory(db, collection_id, memory_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Memory entry not found")
+    await db.commit()
+    return {"status": "success", "deleted_memory_id": memory_id}
+
+
+@api_router.delete("/collections/{collection_id}/memories")
+async def clear_collection_memories(
+    collection_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    col_res = await db.execute(
+        select(CollectionEntity).where(CollectionEntity.id == collection_id)
+    )
+    if not col_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Collection not found")
+    deleted_count = await MemoryService.clear_collection_memories(db, collection_id)
+    await db.commit()
+    return {"status": "success", "deleted_count": deleted_count}
+
+
+
+def _spans_to_entities(run_id: str, spans: List[RunSpan]) -> List[RunSpanEntity]:
+    return [
+        RunSpanEntity(
+            id=sp.span_id,
+            run_id=run_id,
+            parent_span_id=sp.parent_span_id,
+            stage=sp.stage,
+            name=sp.name,
+            start_ms=sp.start_ms,
+            end_ms=sp.end_ms,
+            duration_ms=sp.duration_ms,
+            input_tokens=sp.input_tokens,
+            output_tokens=sp.output_tokens,
+            estimated_cost_usd=sp.estimated_cost_usd,
+            model=sp.model,
+            status=sp.status,
+            error_message=sp.error_message,
+            attributes_json=json.dumps(sp.attributes or {}),
+        )
+        for sp in spans
+    ]
+
+
+def _entity_to_span_dict(row: RunSpanEntity) -> dict:
+    try:
+        attrs = json.loads(row.attributes_json or "{}")
+    except Exception:
+        attrs = {}
+    return {
+        "span_id": row.id,
+        "parent_span_id": row.parent_span_id,
+        "run_id": row.run_id,
+        "stage": row.stage,
+        "name": row.name,
+        "start_ms": row.start_ms or 0,
+        "end_ms": row.end_ms or 0,
+        "duration_ms": row.duration_ms or 0,
+        "input_tokens": row.input_tokens or 0,
+        "output_tokens": row.output_tokens or 0,
+        "estimated_cost_usd": float(row.estimated_cost_usd or 0.0),
+        "model": row.model or "",
+        "status": row.status or "ok",
+        "error_message": row.error_message or "",
+        "attributes": attrs if isinstance(attrs, dict) else {},
+    }
+
+
+def _schedule_otlp_export(run_id: str, trace_out: dict, spans: List[RunSpan]) -> None:
+    if not settings.otel_exporter_otlp_endpoint or not spans:
+        return
+    tracer = trace_out.get("tracer")
+    if tracer is None:
+        return
+
+    async def _run_export():
+        try:
+            await export_spans_otlp(
+                run_id=run_id,
+                spans=list(spans),
+                run_start_unix_ns=tracer.run_start_unix_ns,
+                execution_mode=tracer.execution_mode,
+            )
+        except Exception as exc:
+            logger.warning("Background OTLP export error for %s: %s", run_id, type(exc).__name__)
+
+    asyncio.create_task(_run_export())
 
 
 @api_router.post("/research/run")
@@ -449,6 +688,7 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
 
     async def background_task():
         loop = asyncio.get_running_loop()
+        trace_out: dict = {}
         def on_event(event_type: str, data: dict):
             asyncio.run_coroutine_threadsafe(
                 sse_manager.emit(run_id, event_type, data),
@@ -470,6 +710,7 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                     event_callback=on_event,
                     run_id=run_id,
                     mode=req.mode,
+                    trace_out=trace_out,
                 )
 
                 run_entity = ResearchRunEntity(
@@ -481,8 +722,22 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                     metrics_json=report.metrics.model_dump_json(),
                 )
                 session.add(run_entity)
+                if report.spans:
+                    session.add_all(_spans_to_entities(run_id, report.spans))
+                try:
+                    await MemoryService.save_verified_claims_from_report(
+                        session, req.collection_id, report
+                    )
+                except Exception as mem_err:
+                    logger.warning(
+                        "Failed to persist verified memories for run %s: %s",
+                        run_id,
+                        mem_err,
+                    )
                 await session.commit()
+                _schedule_otlp_export(run_id, trace_out, report.spans)
         except asyncio.CancelledError:
+            partial_spans = list(trace_out["tracer"].spans) if trace_out.get("tracer") else []
             try:
                 async with AsyncSessionLocal() as cancel_session:
                     cancel_entity = ResearchRunEntity(
@@ -494,9 +749,12 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                         metrics_json="{}",
                     )
                     cancel_session.add(cancel_entity)
+                    if partial_spans:
+                        cancel_session.add_all(_spans_to_entities(run_id, partial_spans))
                     await cancel_session.commit()
             except Exception as persist_err:
                 logger.warning("Failed to persist cancelled run %s: %s", run_id, persist_err)
+            _schedule_otlp_export(run_id, trace_out, partial_spans)
             await sse_manager.emit(
                 run_id,
                 "run_cancelled",
@@ -508,6 +766,7 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
             else:
                 logger.exception("Research run %s failed unexpectedly", run_id)
                 err_msg = "Research run failed due to an internal error."
+            partial_spans = list(trace_out["tracer"].spans) if trace_out.get("tracer") else []
             try:
                 async with AsyncSessionLocal() as err_session:
                     err_entity = ResearchRunEntity(
@@ -519,9 +778,12 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                         metrics_json="{}",
                     )
                     err_session.add(err_entity)
+                    if partial_spans:
+                        err_session.add_all(_spans_to_entities(run_id, partial_spans))
                     await err_session.commit()
             except Exception as persist_err:
                 logger.warning("Failed to persist failed run %s: %s", run_id, persist_err)
+            _schedule_otlp_export(run_id, trace_out, partial_spans)
             await sse_manager.emit(run_id, "run_failed", {"error": err_msg})
         finally:
             _active_run_tasks.pop(run_id, None)
@@ -570,6 +832,11 @@ async def delete_research_run(run_id: str, db: AsyncSession = Depends(get_db)):
     run = res.scalar_one_or_none()
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
+    await db.execute(
+        update(CollectionMemoryEntity)
+        .where(CollectionMemoryEntity.source_run_id == run_id)
+        .values(source_run_id=None)
+    )
     await db.delete(run)
     await db.commit()
     return {"status": "success", "deleted_run_id": run_id}
@@ -610,13 +877,35 @@ async def get_research_run(run_id: str, db: AsyncSession = Depends(get_db)):
         return {"run_id": run.id, "status": run.status, **payload}
     return payload
 
+
+@api_router.get("/research/runs/{run_id}/spans")
+async def get_research_run_spans(run_id: str, db: AsyncSession = Depends(get_db)):
+    run_res = await db.execute(select(ResearchRunEntity).where(ResearchRunEntity.id == run_id))
+    run = run_res.scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    stmt = (
+        select(RunSpanEntity)
+        .where(RunSpanEntity.run_id == run_id)
+        .order_by(RunSpanEntity.start_ms.asc(), RunSpanEntity.created_at.asc())
+    )
+    res = await db.execute(stmt)
+    rows = res.scalars().all()
+    return {
+        "run_id": run_id,
+        "status": run.status,
+        "spans": [_entity_to_span_dict(r) for r in rows],
+    }
+
 @api_router.get("/health")
 async def health_check():
     return {
         "status": "healthy",
         "app_name": settings.app_name,
         "app_mode": settings.app_mode,
-        "llm_model": settings.online_llm_model if settings.app_mode == "online" else settings.local_llm_model
+        "llm_model": settings.online_llm_model if settings.app_mode == "online" else settings.local_llm_model,
+        "circuit_breakers": circuit_registry.snapshot(settings.llm_circuit_cooldown_seconds),
     }
 
 class SettingsUpdateRequest(BaseModel):
@@ -863,6 +1152,8 @@ async def reset_all_data(
         # Delete from all tables in proper order
         await db.execute(delete(ChunkEntity))
         await db.execute(delete(DocumentEntity))
+        await db.execute(delete(CollectionMemoryEntity))
+        await db.execute(delete(RunSpanEntity))
         await db.execute(delete(ResearchRunEntity))
         await db.execute(delete(CollectionEntity))
         await db.execute(delete(WorkspaceEntity))
