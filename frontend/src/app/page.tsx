@@ -54,6 +54,8 @@ const REPORT_MODES: Array<{ id: ResearchMode; label: string }> = [
 export default function Home() {
   // Auth & Workspace State
   const [authState, setAuthState] = useState<AuthMeResponse | null>(null);
+  const [isAuthLoading, setIsAuthLoading] = useState(true);
+  const [backendOfflineError, setBackendOfflineError] = useState<string | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authModalTab, setAuthModalTab] = useState<AuthModalTab>("sandbox");
@@ -181,6 +183,7 @@ export default function Home() {
 
   const loadHealthAndWorkspaces = async () => {
     try {
+      setBackendOfflineError(null);
       const [health, me] = await Promise.all([api.getHealth(), api.getAuthMe()]);
       setHealthInfo(health);
       setAuthState(me);
@@ -221,6 +224,13 @@ export default function Home() {
       }
     } catch (e) {
       console.error(e);
+      setBackendOfflineError(
+        "Unable to reach the backend API server. Check that the backend service is running and NEXT_PUBLIC_API_URL is configured."
+      );
+      setAuthState(null);
+      setHealthInfo(null);
+    } finally {
+      setIsAuthLoading(false);
     }
   };
 
@@ -945,7 +955,8 @@ export default function Home() {
 
   const isMultiUser = authState?.auth_mode === "multiuser";
   const currentUser = authState?.user || null;
-  const isAdmin = !isMultiUser || currentUser?.role === "admin";
+  const isAdmin = Boolean(authState && (!isMultiUser || currentUser?.role === "admin"));
+  const isBackendUnavailable = Boolean(backendOfflineError || isAuthLoading);
   const activeWorkspaceObj = workspaces.find((w) => w.id === selectedWorkspace) || null;
   const isReadOnly = Boolean(
     isMultiUser && (!currentUser || !activeWorkspaceObj || activeWorkspaceObj.read_only)
@@ -992,9 +1003,29 @@ export default function Home() {
               </h1>
               <div className="inline-flex items-center gap-1 shrink-0">
                 {!isAdmin ? (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border bg-slate-900 border-slate-700 text-slate-300 whitespace-nowrap">
-                    <Shield className="w-3 h-3 text-emerald-400" />
-                    <span>{isReadOnly ? "Public Showcase" : currentUser?.is_guest ? "Private Sandbox" : "Workspace"}</span>
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border whitespace-nowrap ${
+                      backendOfflineError
+                        ? "bg-red-500/10 border-red-500/30 text-red-300"
+                        : "bg-slate-900 border-slate-700 text-slate-300"
+                    }`}
+                  >
+                    {backendOfflineError ? (
+                      <>
+                        <span className="w-1.5 h-1.5 rounded-full bg-red-400" />
+                        <span>Offline</span>
+                      </>
+                    ) : isAuthLoading ? (
+                      <>
+                        <RefreshCw className="w-3 h-3 animate-spin text-blue-400" />
+                        <span>Connecting...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Shield className="w-3 h-3 text-emerald-400" />
+                        <span>{isReadOnly ? "Public Showcase" : currentUser?.is_guest ? "Private Sandbox" : "Workspace"}</span>
+                      </>
+                    )}
                   </span>
                 ) : isCheckingProvider || !providerStatus || providerStatus.mode !== activeMode ? (
                   <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-semibold text-slate-300">
@@ -1297,6 +1328,32 @@ export default function Home() {
         );
       })()}
 
+      {/* Backend Server Unavailable Banner */}
+      {backendOfflineError && (
+        <div className="no-print rounded-2xl border border-red-500/30 bg-red-500/10 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="p-2 rounded-xl border bg-red-500/20 text-red-300 border-red-500/30 shrink-0">
+              <AlertTriangle className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-white">Backend Server Unavailable</div>
+              <div className="text-[11px] text-slate-300 mt-0.5 leading-snug">{backendOfflineError}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setIsAuthLoading(true);
+              void loadHealthAndWorkspaces();
+            }}
+            className="shrink-0 px-4 py-2 rounded-xl text-xs font-semibold text-white bg-red-600 hover:bg-red-500 shadow-lg shadow-red-600/20 transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry Connection</span>
+          </button>
+        </div>
+      )}
+
       {/* Read-Only Public Demo Banner */}
       {isMultiUser && isReadOnly && activeWorkspaceObj && (
         <div className="no-print rounded-2xl border border-blue-500/30 bg-blue-500/10 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1447,7 +1504,7 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={() => setIsCreatingCollection((v) => !v)}
-                  disabled={isReadOnly}
+                  disabled={isReadOnly || isBackendUnavailable}
                   className="px-2.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-blue-300 flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   title={isReadOnly ? "Read-only demo workspace" : "Create new collection"}
                 >
@@ -2000,7 +2057,7 @@ export default function Home() {
 
                 <button
                   onClick={() => runInvestigation(question, false)}
-                  disabled={isReadOnly || isRunning || !question.trim() || !selectedCollection}
+                  disabled={isReadOnly || isBackendUnavailable || isRunning || !question.trim() || !selectedCollection}
                   title={isReadOnly ? "Start a private sandbox to run new investigations" : undefined}
                   className="btn-primary flex items-center justify-center gap-2 px-6 py-2.5 rounded-2xl text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shadow-lg shadow-blue-600/20"
                 >
