@@ -9,7 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements-linux-cpu.lock .
-RUN pip install --no-cache-dir --require-hashes -r requirements-linux-cpu.lock
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu --require-hashes -r requirements-linux-cpu.lock
 
 COPY app ./app
 COPY alembic ./alembic

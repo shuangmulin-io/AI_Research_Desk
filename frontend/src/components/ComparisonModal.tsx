@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef } from "react";
-import { X, CheckCircle, AlertCircle, ArrowRight } from "lucide-react";
+import { X, CheckCircle, AlertCircle } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 
 interface Props {

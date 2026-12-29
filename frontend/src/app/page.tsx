@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import {
-  api, AppMode, Workspace, Collection, DocumentItem, FinalReport, ClaimItem, EvidenceItem,
+  api, AppMode, Collection, DocumentItem, FinalReport, ClaimItem, EvidenceItem,
   ResearchMode, SavedRunSummary, ProviderStatus, RunSpan, EmbeddingStatus, BatchUploadJob, API_BASE_URL
 } from "@/lib/api";
 import { ClaimPill } from "@/components/ClaimPill";
@@ -16,7 +16,7 @@ import { DocumentViewerModal, DocumentViewerTarget } from "@/components/Document
 
 import {
   Upload, FileText, Globe, Search, Play, Download, Sparkles,
-  Layers, CheckCircle, AlertTriangle, ArrowRight, RefreshCw, Cpu, DollarSign, Clock, HelpCircle, Shield, Key, CornerDownRight, MessageSquare, PlusCircle, Trash2, Coins, Zap, Copy, Printer, Check, History, Square, Link2, FolderPlus, Eye, Plug
+  Layers, AlertTriangle, RefreshCw, DollarSign, Clock, Shield, Key, CornerDownRight, MessageSquare, Trash2, Coins, Zap, Copy, Printer, Check, History, Square, Link2, FolderPlus, Eye, Plug
 } from "lucide-react";
 
 const STARTER_PROMPTS: Array<{ label: string; prompt: string; mode: ResearchMode }> = [
@@ -52,7 +52,6 @@ const REPORT_MODES: Array<{ id: ResearchMode; label: string }> = [
 
 export default function Home() {
   // State
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>("");
   const [collections, setCollections] = useState<Collection[]>([]);
   const [selectedCollection, setSelectedCollection] = useState<string>("");
@@ -180,14 +179,11 @@ export default function Home() {
       const wsList = await api.getWorkspaces();
       if (wsList.length === 0) {
         const defaultWs = await api.createWorkspace("Default Research Workspace", "Primary research environment");
-        setWorkspaces([defaultWs]);
         setSelectedWorkspace(defaultWs.id);
         // eslint-disable-next-line react-hooks/immutability
         loadCollections(defaultWs.id);
       } else {
-        setWorkspaces(wsList);
         setSelectedWorkspace(wsList[0].id);
-        // eslint-disable-next-line react-hooks/immutability
         loadCollections(wsList[0].id);
       }
     } catch (e) {
