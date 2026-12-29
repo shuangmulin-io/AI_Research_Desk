@@ -40,6 +40,28 @@ _ALLOWED_ENV_KEYS = frozenset({
     "OPENAI_COMPAT_EMBEDDING_MODEL",
     "DEBUG",
     "USE_OS_KEYRING",
+    "AUTH_MODE",
+    "SESSION_TTL_HOURS",
+    "GUEST_WORKSPACE_TTL_HOURS",
+    "COOKIE_SECURE",
+    "COOKIE_SAMESITE",
+    "ALLOW_SELF_SIGNUP",
+    "SANDBOX_ACCESS_CODE",
+    "BOOTSTRAP_ADMIN_USERNAME",
+    "BOOTSTRAP_ADMIN_PASSWORD",
+    "RATE_LIMIT_ENABLED",
+    "RATE_LIMIT_RUNS_PER_HOUR",
+    "RATE_LIMIT_UPLOADS_PER_HOUR",
+    "RATE_LIMIT_AUTH_PER_5MIN",
+    "RATE_LIMIT_REINDEX_PER_HOUR",
+    "TRUSTED_PROXY_IPS",
+    "MAX_ACTIVE_GUESTS",
+    "ALLOW_GUEST_WEB_SEARCH",
+})
+
+_INTERNAL_SECRET_ENV_KEYS = frozenset({
+    "BOOTSTRAP_ADMIN_PASSWORD",
+    "SANDBOX_ACCESS_CODE",
 })
 
 
@@ -238,6 +260,9 @@ from app.services.secrets import SECRET_ENV_KEYS, SecretStore
 # Snapshot explicit OS/container environment values BEFORE reading .env so empty
 # scrubbed keys in backend/.env never shadow secrets stored in the OS keyring.
 _EXPLICIT_SECRET_ENV = {k: os.environ.get(k, "").strip() for k in SECRET_ENV_KEYS}
+_EXPLICIT_INTERNAL_SECRET_ENV = {
+    k: os.environ.get(k, "") for k in _INTERNAL_SECRET_ENV_KEYS
+}
 _ENV_FILE_SECRET_VALUES: dict[str, str] = {}
 
 # Robust .env file loader (allowlisted keys only, does not override OS env vars)
@@ -249,7 +274,7 @@ if ENV_FILE.exists():
             k, v = line.split("=", 1)
             k_clean = k.strip()
             if k_clean in _ALLOWED_ENV_KEYS:
-                if k_clean in SECRET_ENV_KEYS:
+                if k_clean in SECRET_ENV_KEYS or k_clean in _INTERNAL_SECRET_ENV_KEYS:
                     _ENV_FILE_SECRET_VALUES[k_clean] = v.strip()
                 else:
                     os.environ.setdefault(k_clean, v.strip())
@@ -261,6 +286,38 @@ def _validated_app_mode(raw: str) -> str:
     if cleaned in ("online", "offline", "openai_compatible"):
         return cleaned
     return "online"
+
+
+def _validated_auth_mode(raw: str) -> str:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return "local"
+    if cleaned in ("local", "multiuser"):
+        return cleaned
+    raise ValueError(f"Invalid AUTH_MODE '{raw}'. Must be 'local' or 'multiuser'.")
+
+
+def _validated_cookie_samesite(raw: str, *, cookie_secure: bool = False) -> str:
+    cleaned = (raw or "").strip().lower()
+    if cleaned not in ("lax", "strict", "none"):
+        cleaned = "lax"
+    if cleaned == "none" and not cookie_secure:
+        raise ValueError("COOKIE_SAMESITE='none' requires COOKIE_SECURE=true.")
+    return cleaned
+
+
+def _parse_ip_networks(raw: str) -> List[str]:
+    result: List[str] = []
+    for item in (raw or "").split(","):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        try:
+            net = ipaddress.ip_network(cleaned, strict=False)
+            result.append(str(net))
+        except ValueError:
+            continue
+    return result
 
 
 class Settings(BaseModel):
@@ -341,6 +398,49 @@ class Settings(BaseModel):
 
     # Optional Document Parsing
     enable_pdf_ocr: bool = _parse_bool(os.getenv("ENABLE_PDF_OCR", "true"), True)
+
+    # Authentication, RBAC & Guest Sandbox (Zero-PII)
+    # Default 'local' keeps desktop single-user mode frictionless; set 'multiuser' for hosted deployments.
+    auth_mode: Literal["local", "multiuser"] = _validated_auth_mode(
+        os.getenv("AUTH_MODE", "local")
+    )  # type: ignore[assignment]
+    session_ttl_hours: int = _parse_bounded_int(os.getenv("SESSION_TTL_HOURS", "168"), 168, 1, 720)
+    guest_workspace_ttl_hours: int = _parse_bounded_int(
+        os.getenv("GUEST_WORKSPACE_TTL_HOURS", "12"), 12, 1, 168
+    )
+    cookie_secure: bool = _parse_bool(os.getenv("COOKIE_SECURE", "false"), False)
+    cookie_samesite: Literal["lax", "strict", "none"] = _validated_cookie_samesite(
+        os.getenv("COOKIE_SAMESITE", "lax"),
+        cookie_secure=_parse_bool(os.getenv("COOKIE_SECURE", "false"), False),
+    )  # type: ignore[assignment]
+    allow_self_signup: bool = _parse_bool(os.getenv("ALLOW_SELF_SIGNUP", "false"), False)
+    allow_guest_web_search: bool = _parse_bool(os.getenv("ALLOW_GUEST_WEB_SEARCH", "false"), False)
+    max_active_guests: int = _parse_bounded_int(os.getenv("MAX_ACTIVE_GUESTS", "50"), 50, 1, 5000)
+    sandbox_access_code: str = (
+        _EXPLICIT_INTERNAL_SECRET_ENV["SANDBOX_ACCESS_CODE"]
+        or _ENV_FILE_SECRET_VALUES.get("SANDBOX_ACCESS_CODE", "")
+    ).strip()
+    bootstrap_admin_username: str = os.getenv("BOOTSTRAP_ADMIN_USERNAME", "").strip()
+    bootstrap_admin_password: str = (
+        _EXPLICIT_INTERNAL_SECRET_ENV["BOOTSTRAP_ADMIN_PASSWORD"]
+        or _ENV_FILE_SECRET_VALUES.get("BOOTSTRAP_ADMIN_PASSWORD", "")
+    )
+    trusted_proxy_ips: List[str] = _parse_ip_networks(os.getenv("TRUSTED_PROXY_IPS", ""))
+
+    # Sliding-Window Rate Limiting (enforced primarily in multiuser mode or when enabled)
+    rate_limit_enabled: bool = _parse_bool(os.getenv("RATE_LIMIT_ENABLED", "true"), True)
+    rate_limit_runs_per_hour: int = _parse_bounded_int(
+        os.getenv("RATE_LIMIT_RUNS_PER_HOUR", "15"), 15, 1, 1000
+    )
+    rate_limit_uploads_per_hour: int = _parse_bounded_int(
+        os.getenv("RATE_LIMIT_UPLOADS_PER_HOUR", "20"), 20, 1, 1000
+    )
+    rate_limit_auth_per_5min: int = _parse_bounded_int(
+        os.getenv("RATE_LIMIT_AUTH_PER_5MIN", "10"), 10, 1, 200
+    )
+    rate_limit_reindex_per_hour: int = _parse_bounded_int(
+        os.getenv("RATE_LIMIT_REINDEX_PER_HOUR", "3"), 3, 1, 100
+    )
     
     # Storage Paths
     database_url: str = f"sqlite+aiosqlite:///{DATA_DIR / 'ai_research_desk.db'}"

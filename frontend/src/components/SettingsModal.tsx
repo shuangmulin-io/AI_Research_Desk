@@ -144,9 +144,11 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, onSettingsSave
   const [pullMessage, setPullMessage] = useState<string | null>(null);
 
   const fetchOllamaStatus = () => {
-    fetch(`${API_BASE_URL}/ollama/status?_t=${Date.now()}`, { cache: "no-store" })
-      .then((res) => res.json())
-      .then((data) => setOllamaStatus(data))
+    fetch(`${API_BASE_URL}/ollama/status?_t=${Date.now()}`, { cache: "no-store", credentials: "include" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data) setOllamaStatus(data);
+      })
       .catch(() =>
         setOllamaStatus({
           running: false,
@@ -160,10 +162,10 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, onSettingsSave
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
-    fetch(`${API_BASE_URL}/settings?_t=${Date.now()}`, { cache: "no-store" })
-      .then((res) => res.json())
+    fetch(`${API_BASE_URL}/settings?_t=${Date.now()}`, { cache: "no-store", credentials: "include" })
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (cancelled) return;
+        if (cancelled || !data) return;
         setVerifyResult(null);
         setCompatVerifyResult(null);
         setPullMessage(null);
@@ -196,10 +198,10 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, onSettingsSave
         setClearCompatKey(false);
       })
       .catch(console.error);
-    fetch(`${API_BASE_URL}/ollama/status?_t=${Date.now()}`, { cache: "no-store" })
-      .then((res) => res.json())
+    fetch(`${API_BASE_URL}/ollama/status?_t=${Date.now()}`, { cache: "no-store", credentials: "include" })
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (!cancelled) setOllamaStatus(data);
+        if (!cancelled && data) setOllamaStatus(data);
       })
       .catch(() => {
         if (!cancelled) {
@@ -234,6 +236,7 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, onSettingsSave
     try {
       const res = await fetch(`${API_BASE_URL}/settings/verify-gemini`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key: candidateKey || undefined }),
       });
@@ -263,6 +266,7 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, onSettingsSave
     try {
       const res = await fetch(`${API_BASE_URL}/ollama/pull`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model_name: modelToPull.trim() }),
       });
@@ -348,6 +352,7 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, onSettingsSave
 
       const res = await fetch(`${API_BASE_URL}/settings`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });

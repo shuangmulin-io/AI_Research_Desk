@@ -40,7 +40,13 @@ Query → [1] Query Strategy (sub-questions & search queries)
 
 ## Security & Privacy Hardening
 
-> **Threat Model Note:** AI Research Desk v1.0 is designed for **local single-user desktop use** (`127.0.0.1`). If you ever expose it to a LAN or public internet, add authentication/RBAC, rate limiting, and TLS before exposing endpoints.
+> **Threat Model Note:** AI Research Desk defaults to **local single-user desktop mode** (`AUTH_MODE=local`, `127.0.0.1`). For LAN, Docker, or public internet portfolio deployments, set **`AUTH_MODE=multiuser`** to enable **Zero-PII Authentication, RBAC workspace isolation, read-only public demo showcases, ephemeral 12-hour guest sandboxes, and sliding-window rate limiting**.
+
+- **Zero-PII Multi-User Auth, RBAC & Ephemeral Guest Sandboxes (`AUTH_MODE=multiuser`)**:
+  - **No email collected**: Accounts use username + password only (`hashlib.scrypt` memory-hard hashing, SHA-256-hashed revocable sessions in `user_sessions`, `HttpOnly` `ard_session` cookies, Alembic migration `0007_add_auth_rbac_and_workspace_isolation`).
+  - **Portfolio-ready public showcase**: Admins can toggle any workspace **`Public Demo Showcase: ON`** so visitors/employers can inspect reports, citations, and documents read-only with zero login friction while all write and admin endpoints remain blocked (`401`/`403`).
+  - **1-Click Private Guest Sandbox**: Visitors can launch an isolated 12-hour temporary workspace (`GUEST_WORKSPACE_TTL_HOURS=12`, optional `SANDBOX_ACCESS_CODE`) with zero signup and automatic expiry/deletion cleanup (`POST /api/auth/logout` with `delete_sandbox: true` deletes immediately).
+  - **Per-User & Per-IP Rate Limiting**: Thread-safe sliding-window limits on auth, uploads, and research runs returning `429` with `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining`.
 
 - **Host & Network Protection**: `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, optional `ALLOWED_HOSTS`), explicit CORS method/header allowlists, loopback-bound frontend (`-H 127.0.0.1`), and `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` headers.
 - **SSRF & Offline Isolation**: DNS-pinned `httpcore` transport (`PinnedPublicNetworkBackend` / `PinnedPublicHTTPTransport`) closes DNS rebinding (TOCTOU) by validating every A/AAAA record (including `100.64.0.0/10` and `ipv4_mapped`) and dialing the pinned IP literal directly while preserving `Host` and TLS SNI. Restricts ports to `{80, 443}`, disables Unix domain sockets, re-validates every redirect hop manually, enforces HTML `Content-Type` + 2 MB streaming caps, and sets `trust_env=False` on all external fetch and local Ollama HTTP clients.
@@ -117,6 +123,19 @@ Open [http://localhost:3000](http://localhost:3000).
 | `ALLOWED_HOSTS` | *(empty)* | Extra comma-separated `TrustedHost` values |
 | `DEBUG` | `false` | Set `true` to enable `/docs`, `/redoc`, `/openapi.json`, and Uvicorn reload |
 | `USE_OS_KEYRING` | `true` | Store API keys in OS Credential Manager / Keychain (auto-falls back to `.env` in headless/Docker) |
+| `AUTH_MODE` | `local` | `local` (single-user desktop) or `multiuser` (Zero-PII auth, RBAC, guest sandboxes, rate limits) |
+| `SESSION_TTL_HOURS` | `168` | Session cookie expiry for admin/user accounts (hours) |
+| `GUEST_WORKSPACE_TTL_HOURS` | `12` | Auto-purge TTL for ephemeral guest sandboxes (hours) |
+| `COOKIE_SECURE` | `false` | Set `true` behind HTTPS in production |
+| `COOKIE_SAMESITE` | `lax` | Cookie `SameSite` attribute (`lax`, `strict`, `none`) |
+| `ALLOW_SELF_SIGNUP` | `false` | Allow non-admin self-registration after initial admin setup |
+| `SANDBOX_ACCESS_CODE` | *(empty)* | Optional shared code required to start a private guest sandbox |
+| `BOOTSTRAP_ADMIN_USERNAME` | *(empty)* | Optional startup admin username (used if no admin exists yet) |
+| `BOOTSTRAP_ADMIN_PASSWORD` | *(empty)* | Optional startup admin password (min 8 chars) |
+| `RATE_LIMIT_ENABLED` | `true` | Enables sliding-window rate limits in `multiuser` mode |
+| `RATE_LIMIT_RUNS_PER_HOUR` | `15` | Max research runs per hour per user/IP |
+| `RATE_LIMIT_UPLOADS_PER_HOUR` | `20` | Max uploads/URL ingests per hour per user/IP |
+| `RATE_LIMIT_AUTH_PER_5MIN` | `10` | Max login/register/sandbox requests per 5 min per IP |
 
 ---
 

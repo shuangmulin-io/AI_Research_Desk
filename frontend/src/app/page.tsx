@@ -2,21 +2,22 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import {
-  api, AppMode, Collection, DocumentItem, FinalReport, ClaimItem, EvidenceItem,
-  ResearchMode, SavedRunSummary, ProviderStatus, RunSpan, EmbeddingStatus, BatchUploadJob, API_BASE_URL
+  api, AppMode, AuthMeResponse, Collection, DocumentItem, FinalReport, ClaimItem, EvidenceItem,
+  ResearchMode, SavedRunSummary, ProviderStatus, RunSpan, EmbeddingStatus, BatchUploadJob, Workspace, API_BASE_URL
 } from "@/lib/api";
 import { ClaimPill } from "@/components/ClaimPill";
 import { ExecutionTimeline, TimelineEvent, TracePlan } from "@/components/ExecutionTimeline";
 import { ComparisonModal } from "@/components/ComparisonModal";
 import { SettingsModal } from "@/components/SettingsModal";
 import { ResetModal } from "@/components/ResetModal";
+import { AuthModal, AuthModalTab } from "@/components/AuthModal";
 import { ReportViewer } from "@/components/ReportViewer";
 import { ClaimInspectorCard } from "@/components/ClaimInspectorCard";
 import { DocumentViewerModal, DocumentViewerTarget } from "@/components/DocumentViewerModal";
 
 import {
   Upload, FileText, Globe, Search, Play, Download, Sparkles,
-  Layers, AlertTriangle, RefreshCw, DollarSign, Clock, Shield, Key, CornerDownRight, MessageSquare, Trash2, Coins, Zap, Copy, Printer, Check, History, Square, Link2, FolderPlus, Eye, Plug
+  Layers, AlertTriangle, RefreshCw, DollarSign, Clock, Shield, Key, CornerDownRight, MessageSquare, Trash2, Coins, Zap, Copy, Printer, Check, History, Square, Link2, FolderPlus, Eye, Plug, LogIn, LogOut, Lock
 } from "lucide-react";
 
 const STARTER_PROMPTS: Array<{ label: string; prompt: string; mode: ResearchMode }> = [
@@ -51,6 +52,13 @@ const REPORT_MODES: Array<{ id: ResearchMode; label: string }> = [
 
 
 export default function Home() {
+  // Auth & Workspace State
+  const [authState, setAuthState] = useState<AuthMeResponse | null>(null);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [authModalTab, setAuthModalTab] = useState<AuthModalTab>("sandbox");
+  const [isTogglingDemo, setIsTogglingDemo] = useState(false);
+
   // State
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>("");
   const [collections, setCollections] = useState<Collection[]>([]);
@@ -173,21 +181,104 @@ export default function Home() {
 
   const loadHealthAndWorkspaces = async () => {
     try {
-      const health = await api.getHealth();
+      const [health, me] = await Promise.all([api.getHealth(), api.getAuthMe()]);
       setHealthInfo(health);
-      loadProviderStatus();
+      setAuthState(me);
+
+      const isAdminUser = me.auth_mode === "local" || me.user?.role === "admin";
+      if (isAdminUser) {
+        loadProviderStatus();
+      } else {
+        setProviderStatus(null);
+      }
+
       const wsList = await api.getWorkspaces();
       if (wsList.length === 0) {
-        const defaultWs = await api.createWorkspace("Default Research Workspace", "Primary research environment");
-        setSelectedWorkspace(defaultWs.id);
-        // eslint-disable-next-line react-hooks/immutability
-        loadCollections(defaultWs.id);
+        if (isAdminUser) {
+          const defaultWs = await api.createWorkspace("Default Research Workspace", "Primary research environment");
+          setWorkspaces([defaultWs]);
+          setSelectedWorkspace(defaultWs.id);
+          // eslint-disable-next-line react-hooks/immutability
+          loadCollections(defaultWs.id);
+        } else {
+          setWorkspaces([]);
+          setSelectedWorkspace("");
+          setCollections([]);
+          setSelectedCollection("");
+          setDocuments([]);
+          setTotalDocuments(0);
+          setHasMoreDocuments(false);
+          setSavedRuns([]);
+          setTotalSavedRuns(0);
+          setHasMoreRuns(false);
+          setEmbeddingStatus(null);
+        }
       } else {
-        setSelectedWorkspace(wsList[0].id);
-        loadCollections(wsList[0].id);
+        setWorkspaces(wsList);
+        const preferredWs = wsList.find((w) => !w.read_only) || wsList[0];
+        setSelectedWorkspace(preferredWs.id);
+        loadCollections(preferredWs.id);
       }
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const openAuthModal = (tab: AuthModalTab) => {
+    setAuthModalTab(tab);
+    setIsAuthModalOpen(true);
+  };
+
+  const handleLogout = async (deleteSandbox: boolean = false) => {
+    try {
+      await api.logout(deleteSandbox);
+      eventSourceRef.current?.close();
+      eventSourceRef.current = null;
+      batchEventSourceRef.current?.close();
+      batchEventSourceRef.current = null;
+      clearThreadState(true);
+      setBatchUploadJob(null);
+      setIngestUrlValue("");
+      setUploadError(null);
+      setReindexNotice(null);
+      setComparisonReport(null);
+      setIsSettingsOpen(false);
+      setIsResetOpen(false);
+      setDocuments([]);
+      setTotalDocuments(0);
+      setHasMoreDocuments(false);
+      setSavedRuns([]);
+      setTotalSavedRuns(0);
+      setHasMoreRuns(false);
+      setViewerTarget(null);
+      await loadHealthAndWorkspaces();
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleSelectWorkspace = (wsId: string) => {
+    setSelectedWorkspace(wsId);
+    setResearchThread([]);
+    setTimelineEvents([]);
+    setActiveInspector(null);
+    loadCollections(wsId);
+  };
+
+  const handleTogglePublicDemo = async () => {
+    const activeWs = workspaces.find((w) => w.id === selectedWorkspace);
+    if (!activeWs || isTogglingDemo) return;
+    setIsTogglingDemo(true);
+    try {
+      const nextValue = !activeWs.is_demo_public;
+      const updated = await api.setWorkspaceDemoVisibility(activeWs.id, nextValue);
+      setWorkspaces((prev) =>
+        prev.map((w) => (w.id === activeWs.id ? { ...w, is_demo_public: updated.is_demo_public } : w))
+      );
+    } catch (err: any) {
+      setUploadError(err?.message || "Could not update public demo visibility.");
+    } finally {
+      setIsTogglingDemo(false);
     }
   };
 
@@ -203,7 +294,9 @@ export default function Home() {
     try {
       const health = await api.getHealth();
       setHealthInfo(health);
-      await loadProviderStatus();
+      if (authState?.auth_mode !== "multiuser" || authState?.user?.role === "admin") {
+        await loadProviderStatus();
+      }
       if (collectionId) {
         await loadEmbeddingStatus(collectionId);
       }
@@ -242,6 +335,7 @@ export default function Home() {
         try {
           const res = await fetch(`${API_BASE_URL}/settings`, {
             method: "POST",
+            credentials: "include",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ app_mode: targetMode }),
           });
@@ -511,7 +605,10 @@ export default function Home() {
       setBatchUploadJob(job);
       batchEventSourceRef.current?.close();
 
-      const es = new EventSource(`${API_BASE_URL}/uploads/batches/${encodeURIComponent(job.batch_id)}/stream`);
+      const es = new EventSource(
+        `${API_BASE_URL}/uploads/batches/${encodeURIComponent(job.batch_id)}/stream`,
+        { withCredentials: true }
+      );
       batchEventSourceRef.current = es;
 
       es.onmessage = (event) => {
@@ -651,7 +748,9 @@ export default function Home() {
       eventSourceRef.current?.close();
 
       // Connect to SSE stream
-      const eventSource = new EventSource(`${API_BASE_URL}/research/stream/${run_id}`);
+      const eventSource = new EventSource(`${API_BASE_URL}/research/stream/${run_id}`, {
+        withCredentials: true,
+      });
       eventSourceRef.current = eventSource;
 
       eventSource.onmessage = (event) => {
@@ -844,6 +943,17 @@ export default function Home() {
     window.print();
   };
 
+  const isMultiUser = authState?.auth_mode === "multiuser";
+  const currentUser = authState?.user || null;
+  const isAdmin = !isMultiUser || currentUser?.role === "admin";
+  const activeWorkspaceObj = workspaces.find((w) => w.id === selectedWorkspace) || null;
+  const isReadOnly = Boolean(
+    isMultiUser && (!currentUser || !activeWorkspaceObj || activeWorkspaceObj.read_only)
+  );
+  const showEmptyUnauthWelcome = Boolean(
+    isMultiUser && !currentUser && workspaces.length === 0
+  );
+
   const activeMode: AppMode = (healthInfo?.app_mode as AppMode) || "online";
   const isOnline = activeMode === "online";
   const isUnconfiguredModel =
@@ -881,7 +991,12 @@ export default function Home() {
                 Investigation Control Center
               </h1>
               <div className="inline-flex items-center gap-1 shrink-0">
-                {isCheckingProvider || !providerStatus || providerStatus.mode !== activeMode ? (
+                {!isAdmin ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border bg-slate-900 border-slate-700 text-slate-300 whitespace-nowrap">
+                    <Shield className="w-3 h-3 text-emerald-400" />
+                    <span>{isReadOnly ? "Public Showcase" : currentUser?.is_guest ? "Private Sandbox" : "Workspace"}</span>
+                  </span>
+                ) : isCheckingProvider || !providerStatus || providerStatus.mode !== activeMode ? (
                   <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-semibold text-slate-300">
                     <RefreshCw className="w-3 h-3 animate-spin text-blue-400" />
                     <span>Checking status...</span>
@@ -945,6 +1060,7 @@ export default function Home() {
                     </span>
                   </button>
                 )}
+                {isAdmin && (
                 <button
                   type="button"
                   onClick={loadProviderStatus}
@@ -955,6 +1071,7 @@ export default function Home() {
                 >
                   <RefreshCw className={`w-3 h-3 ${isCheckingProvider ? "animate-spin" : ""}`} />
                 </button>
+                )}
               </div>
             </div>
             <p className="text-xs text-slate-400 whitespace-nowrap leading-tight mt-1">
@@ -968,7 +1085,8 @@ export default function Home() {
 
         {/* Right: Mode Switcher stacked above Actions & Cost Badge */}
         <div className="flex flex-col items-start lg:items-end gap-2.5">
-          {/* Top row: 1-Click 3-Way Mode Switcher Buttons */}
+          {/* Top row: 1-Click 3-Way Mode Switcher Buttons (Admin only) */}
+          {isAdmin && (
           <div className="flex flex-wrap items-center gap-1.5 bg-slate-950/80 p-1.5 rounded-2xl border border-slate-800 shrink-0">
             <button
               onClick={() => handleQuickModeToggle("online")}
@@ -1005,9 +1123,64 @@ export default function Home() {
               <span>100% Offline</span>
             </button>
           </div>
+          )}
 
-          {/* Bottom row: Actions & Cost Badge */}
+          {/* Bottom row: Account, Actions & Cost Badge */}
           <div className="flex flex-wrap items-center gap-2">
+            {isMultiUser && !currentUser && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openAuthModal("sandbox")}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-all shadow-md shadow-emerald-600/20 cursor-pointer shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Start Private Sandbox</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openAuthModal("login")}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-slate-900/90 border border-slate-700 hover:border-slate-500 text-xs font-semibold text-slate-200 hover:text-white transition-all shadow-md cursor-pointer shrink-0"
+                >
+                  <LogIn className="w-3.5 h-3.5 text-blue-400" />
+                  <span>{authState?.has_admin ? "Sign In" : "Setup Admin"}</span>
+                </button>
+              </>
+            )}
+
+            {isMultiUser && currentUser && currentUser.is_guest && (
+              <div className="flex items-center gap-1.5 pl-3 pr-1.5 py-1 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300 shrink-0">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span className="font-semibold">Guest Sandbox ({authState?.guest_ttl_hours || 12}h)</span>
+                <button
+                  type="button"
+                  onClick={() => handleLogout(true)}
+                  className="ml-1 px-2 py-1 rounded-xl bg-emerald-950/60 hover:bg-red-900/60 text-[11px] font-semibold text-emerald-200 hover:text-white transition-colors cursor-pointer"
+                  title="Delete this temporary sandbox and exit"
+                >
+                  End Sandbox
+                </button>
+              </div>
+            )}
+
+            {isMultiUser && currentUser && !currentUser.is_guest && (
+              <div className="flex items-center gap-1.5 pl-3 pr-1.5 py-1 rounded-2xl bg-blue-500/10 border border-blue-500/30 text-xs text-blue-200 shrink-0">
+                <Shield className="w-3.5 h-3.5 text-blue-400" />
+                <span className="font-semibold">
+                  {currentUser.username} ({currentUser.role === "admin" ? "Admin" : "User"})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleLogout(false)}
+                  className="ml-1 flex items-center gap-1 px-2 py-1 rounded-xl bg-slate-900/80 hover:bg-slate-800 text-[11px] font-semibold text-slate-200 hover:text-white transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-3 h-3" />
+                  <span>Sign Out</span>
+                </button>
+              </div>
+            )}
+
+            {isAdmin && (
             <button
               onClick={() => openSettings(activeMode)}
               className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-slate-900/90 border border-slate-700 hover:border-slate-500 text-xs font-semibold text-slate-200 hover:text-white transition-all shadow-md cursor-pointer shrink-0"
@@ -1015,7 +1188,9 @@ export default function Home() {
               <Key className="w-3.5 h-3.5 text-blue-400" />
               <span>API Keys & Models</span>
             </button>
+            )}
 
+            {isAdmin && (
             <button
               onClick={() => setIsResetOpen(true)}
               className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-red-950/30 border border-red-900/40 hover:border-red-500/50 text-xs font-semibold text-red-300 hover:text-white transition-all shadow-md cursor-pointer shrink-0"
@@ -1023,6 +1198,7 @@ export default function Home() {
               <Trash2 className="w-3.5 h-3.5 text-red-400" />
               <span>Reset / Start Over</span>
             </button>
+            )}
 
             <div className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300 shrink-0">
               <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
@@ -1042,8 +1218,8 @@ export default function Home() {
 
       </div>
 
-      {/* Contextual Setup Guidance Banner (when active mode isn't ready) */}
-      {!isCheckingProvider && providerStatus && providerStatus.mode === activeMode && !providerStatus.ready && (() => {
+      {/* Contextual Setup Guidance Banner (Admin only, when active mode isn't ready) */}
+      {isAdmin && !isCheckingProvider && providerStatus && providerStatus.mode === activeMode && !providerStatus.ready && (() => {
         const mode = providerStatus.mode;
         const isCompat = mode === "openai_compatible";
         const isOff = mode === "offline";
@@ -1121,6 +1297,65 @@ export default function Home() {
         );
       })()}
 
+      {/* Read-Only Public Demo Banner */}
+      {isMultiUser && isReadOnly && activeWorkspaceObj && (
+        <div className="no-print rounded-2xl border border-blue-500/30 bg-blue-500/10 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="p-2 rounded-xl border bg-blue-500/20 text-blue-300 border-blue-500/30 shrink-0">
+              <Lock className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-white">Read-Only Public Showcase</div>
+              <div className="text-[11px] text-slate-300 mt-0.5 leading-snug">
+                Browse verified reports, citations, and source documents freely. Start a private {authState?.guest_ttl_hours || 12}h sandbox to upload your own files and run investigations.
+              </div>
+            </div>
+          </div>
+          {!currentUser && (
+            <button
+              type="button"
+              onClick={() => openAuthModal("sandbox")}
+              className="shrink-0 px-4 py-2 rounded-xl text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 shadow-lg shadow-emerald-600/20 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Start Private Sandbox →
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Unauthenticated Welcome Card when no public showcase exists yet */}
+      {showEmptyUnauthWelcome && (
+        <div className="glass-panel no-print p-8 rounded-3xl border border-slate-800 text-center space-y-4">
+          <div className="mx-auto w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+            <Shield className="w-6 h-6" />
+          </div>
+          <div className="space-y-1.5 max-w-lg mx-auto">
+            <h2 className="text-lg font-bold text-white">Welcome to AI Research Desk</h2>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              This instance enforces private workspace isolation with zero-PII authentication (no email collected). Launch a temporary private sandbox to try the full multi-agent research pipeline, or sign in as an admin.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => openAuthModal("sandbox")}
+              className="px-5 py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white shadow-lg shadow-emerald-600/25 flex items-center gap-2 cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Start Private {authState?.guest_ttl_hours || 12}h Sandbox</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openAuthModal("login")}
+              className="px-5 py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-2 cursor-pointer"
+            >
+              <LogIn className="w-4 h-4 text-blue-400" />
+              <span>{authState?.has_admin ? "Admin / Sign In" : "Create Admin Account"}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Workspace Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         {/* Left Column: Sticky Claim Inspector, Collection, Ingestion & Saved Runs (4 cols) */}
@@ -1153,6 +1388,47 @@ export default function Home() {
               </span>
             </div>
 
+            {/* Workspace Switcher & Admin Public Demo Toggle */}
+            {(workspaces.length > 1 || (isMultiUser && isAdmin && activeWorkspaceObj)) && (
+              <div className="space-y-2 pb-2 border-b border-slate-800/80">
+                {workspaces.length > 1 && (
+                  <select
+                    value={selectedWorkspace}
+                    onChange={(e) => handleSelectWorkspace(e.target.value)}
+                    aria-label="Active workspace"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                  >
+                    {workspaces.map((ws) => (
+                      <option key={ws.id} value={ws.id}>
+                        {ws.name}
+                        {ws.is_demo_public ? " (Public Demo)" : ws.read_only ? " (Read-Only)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {isMultiUser && isAdmin && activeWorkspaceObj && (
+                  <button
+                    type="button"
+                    onClick={handleTogglePublicDemo}
+                    disabled={isTogglingDemo}
+                    className={`w-full px-3 py-1.5 rounded-xl text-[11px] font-semibold border flex items-center justify-between transition-colors cursor-pointer disabled:opacity-50 ${
+                      activeWorkspaceObj.is_demo_public
+                        ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20"
+                        : "bg-slate-900/80 border-slate-700 text-slate-300 hover:border-slate-500"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>Public Demo Showcase</span>
+                    </span>
+                    <span className="font-mono text-[10px]">
+                      {activeWorkspaceObj.is_demo_public ? "ON" : "OFF"}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Active Collection Switcher */}
             <div className="space-y-2">
               <div className="flex items-center gap-2">
@@ -1171,8 +1447,9 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={() => setIsCreatingCollection((v) => !v)}
-                  className="px-2.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-blue-300 flex items-center gap-1 shrink-0 cursor-pointer"
-                  title="Create new collection"
+                  disabled={isReadOnly}
+                  className="px-2.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-blue-300 flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  title={isReadOnly ? "Read-only demo workspace" : "Create new collection"}
                 >
                   <FolderPlus className="w-3.5 h-3.5" />
                   <span>New</span>
@@ -1218,6 +1495,7 @@ export default function Home() {
                     These files were indexed under another mode. Keyword search still works, but re-syncing restores full smart search for{" "}
                     <span className="font-semibold text-amber-100">{formatSyncModeLabel(embeddingStatus.active_mode)}</span> mode.
                   </p>
+                  {!isReadOnly && (
                   <button
                     type="button"
                     onClick={handleReindexCollection}
@@ -1229,6 +1507,7 @@ export default function Home() {
                       {isReindexing ? "Updating search index..." : "Update Search Index"}
                     </span>
                   </button>
+                  )}
                 </div>
               ) : (
                 <div className="px-3 py-2 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-between gap-2 text-[11px]">
@@ -1243,6 +1522,7 @@ export default function Home() {
                       Search Ready ({formatSyncShortModeLabel(embeddingStatus.active_mode)})
                     </span>
                   </div>
+                  {!isReadOnly && (
                   <button
                     type="button"
                     onClick={handleReindexCollection}
@@ -1253,6 +1533,7 @@ export default function Home() {
                     <RefreshCw className={`w-3 h-3 ${isReindexing ? "animate-spin" : ""}`} />
                     <span>{isReindexing ? "Syncing..." : "Re-sync"}</span>
                   </button>
+                  )}
                 </div>
               )
             )}
@@ -1317,6 +1598,7 @@ export default function Home() {
                       >
                         <Eye className="w-3.5 h-3.5" />
                       </button>
+                      {!isReadOnly && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1333,6 +1615,7 @@ export default function Home() {
                           <Trash2 className="w-3.5 h-3.5" />
                         )}
                       </button>
+                      )}
                     </div>
                   </div>
                 ))
@@ -1416,7 +1699,9 @@ export default function Home() {
               </div>
             )}
 
-            {/* Drag-and-Drop Upload Box */}
+            {/* Drag-and-Drop Upload Box & Ingest Web URL (hidden in read-only demo) */}
+            {!isReadOnly && (
+            <>
             <div
               className="relative"
               onDragOver={(e) => {
@@ -1488,12 +1773,14 @@ export default function Home() {
               <button
                 type="button"
                 onClick={handleIngestUrl}
-                disabled={isIngestingUrl || !ingestUrlValue.trim() || !selectedCollection}
+                disabled={isReadOnly || isIngestingUrl || !ingestUrlValue.trim() || !selectedCollection}
                 className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-blue-300 disabled:opacity-50 shrink-0 cursor-pointer flex items-center gap-1"
               >
                 {isIngestingUrl ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <span>+ Add</span>}
               </button>
             </div>
+            </>
+            )}
 
             {uploadError && (
               <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-400">
@@ -1551,6 +1838,7 @@ export default function Home() {
                           )}
                         </div>
                       </div>
+                      {!isReadOnly && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1567,6 +1855,7 @@ export default function Home() {
                           <Trash2 className="w-3.5 h-3.5" />
                         )}
                       </button>
+                      )}
                     </div>
                   );
                 })
@@ -1658,12 +1947,28 @@ export default function Home() {
             {/* Options & Action */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
               <div className="flex flex-col gap-2">
-                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                <label
+                  className={`flex items-center gap-2 text-xs select-none ${
+                    currentUser?.is_guest && !authState?.allow_guest_web_search
+                      ? "text-slate-500 cursor-not-allowed opacity-70"
+                      : "text-slate-300 cursor-pointer"
+                  }`}
+                  title={
+                    currentUser?.is_guest && !authState?.allow_guest_web_search
+                      ? "Live web search is disabled in guest sandboxes"
+                      : undefined
+                  }
+                >
                   <input
                     type="checkbox"
-                    checked={enableWebSearch}
+                    checked={
+                      currentUser?.is_guest && !authState?.allow_guest_web_search
+                        ? false
+                        : enableWebSearch
+                    }
+                    disabled={Boolean(currentUser?.is_guest && !authState?.allow_guest_web_search)}
                     onChange={(e) => setEnableWebSearch(e.target.checked)}
-                    className="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0 cursor-pointer"
+                    className="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-0 cursor-pointer disabled:cursor-not-allowed"
                   />
                   <Globe className="w-3.5 h-3.5 text-blue-400" />
                   <span>Enable Live Web Search (Opt-In)</span>
@@ -1695,7 +2000,8 @@ export default function Home() {
 
                 <button
                   onClick={() => runInvestigation(question, false)}
-                  disabled={isRunning || !question.trim() || !selectedCollection}
+                  disabled={isReadOnly || isRunning || !question.trim() || !selectedCollection}
+                  title={isReadOnly ? "Start a private sandbox to run new investigations" : undefined}
                   className="btn-primary flex items-center justify-center gap-2 px-6 py-2.5 rounded-2xl text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shadow-lg shadow-blue-600/20"
                 >
                   {isRunning ? (
@@ -1888,6 +2194,7 @@ export default function Home() {
                           Cached (v{turnReport.cache_collection_version || 1} • $0.00)
                         </span>
                       </div>
+                      {!isReadOnly && (
                       <button
                         type="button"
                         disabled={isRunning}
@@ -1898,6 +2205,7 @@ export default function Home() {
                         <RefreshCw className="w-3 h-3" />
                         <span>Re-run Fresh</span>
                       </button>
+                      )}
                     </div>
                   ) : turnReport.metrics.execution_mode === "offline" ||
                   (turnReport.metrics.execution_mode === "openai_compatible" &&
@@ -2005,7 +2313,7 @@ export default function Home() {
           ))}
 
           {/* Follow-up Inquiry Bar (Multi-Turn Thread Input) */}
-          {researchThread.length > 0 && (
+          {researchThread.length > 0 && !isReadOnly && (
             <div ref={bottomThreadRef} className="glass-panel no-print p-6 rounded-3xl space-y-4 border border-blue-500/30 shadow-2xl bg-gradient-to-b from-slate-900/90 to-slate-950/90">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-sm font-bold text-blue-400">
@@ -2121,6 +2429,22 @@ export default function Home() {
           onClose={() => setViewerTarget(null)}
         />
       )}
+
+      {/* Zero-PII Auth / Private Guest Sandbox Modal */}
+      <AuthModal
+        key={authModalTab}
+        isOpen={isAuthModalOpen}
+        initialTab={authModalTab}
+        hasAdmin={authState?.has_admin ?? true}
+        allowSelfSignup={authState?.allow_self_signup ?? false}
+        sandboxCodeRequired={authState?.sandbox_code_required ?? false}
+        guestTtlHours={authState?.guest_ttl_hours ?? 12}
+        onClose={() => setIsAuthModalOpen(false)}
+        onAuthenticated={async () => {
+          clearThreadState(true);
+          await loadHealthAndWorkspaces();
+        }}
+      />
     </div>
   );
 }

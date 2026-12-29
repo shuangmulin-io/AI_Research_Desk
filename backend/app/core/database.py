@@ -66,11 +66,23 @@ def run_migrations(database_url: Optional[str] = None) -> None:
                 if "collections" in existing_tables
                 else set()
             )
+            ws_cols = (
+                {c["name"] for c in insp.get_columns("workspaces")}
+                if "workspaces" in existing_tables
+                else set()
+            )
     finally:
         inspect_engine.dispose()
 
     if "alembic_version" not in existing_tables and "workspaces" in existing_tables:
-        if "memory_edges" in existing_tables and "query_cache" in existing_tables and "version" in col_cols:
+        if (
+            "users" in existing_tables
+            and "user_sessions" in existing_tables
+            and "owner_id" in ws_cols
+            and "is_demo_public" in ws_cols
+        ):
+            command.stamp(cfg, "0007_add_auth_rbac_and_workspace_isolation")
+        elif "memory_edges" in existing_tables and "query_cache" in existing_tables and "version" in col_cols:
             command.stamp(cfg, "0006_add_memory_edges")
         elif "query_cache" in existing_tables and "version" in col_cols:
             command.stamp(cfg, "0005_add_collection_version_and_query_cache")

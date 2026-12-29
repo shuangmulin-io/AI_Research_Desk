@@ -102,13 +102,14 @@ class DocumentIngestionService:
     def parse_and_chunk(cls, file_path: Path, filename: str) -> Tuple[List[ParsedChunk], int]:
         suffix = file_path.suffix.lower()
         if suffix == ".pdf":
-            return cls._parse_pdf(file_path, filename)
+            chunks, total_words = cls._parse_pdf(file_path, filename)
         elif suffix in [".md", ".markdown"]:
-            return cls._parse_markdown(file_path, filename)
+            chunks, total_words = cls._parse_markdown(file_path, filename)
         elif suffix == ".docx":
-            return cls._parse_docx(file_path, filename)
+            chunks, total_words = cls._parse_docx(file_path, filename)
         else:
-            return cls._parse_plain_text(file_path, filename)
+            chunks, total_words = cls._parse_plain_text(file_path, filename)
+        return chunks[:MAX_CHUNKS_PER_DOC], total_words
 
     @classmethod
     def _extract_pdf_tables(
@@ -440,7 +441,7 @@ class DocumentIngestionService:
                     if current_paras:
                         items.append(("prose", current_heading, current_paras))
                         current_paras = []
-                    current_heading = para_text
+                    current_heading = para_text[:160]
                 else:
                     current_paras.append(para_text)
                     total_words += len(para_text.split())
@@ -523,7 +524,7 @@ class DocumentIngestionService:
                 if current_lines:
                     sections.append((current_heading, current_lines))
                     current_lines = []
-                current_heading = header_match.group(2).strip()
+                current_heading = header_match.group(2).strip()[:160]
             else:
                 current_lines.append(line)
 
@@ -582,6 +583,8 @@ class DocumentIngestionService:
                     metadata=meta,
                 )
             )
+            if len(chunks) >= MAX_CHUNKS_PER_DOC:
+                break
         return chunks, total_words
 
     @classmethod

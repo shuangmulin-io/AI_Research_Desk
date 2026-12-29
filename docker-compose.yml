@@ -9,6 +9,23 @@ services:
       APP_MODE: ${APP_MODE:-online}
       DEBUG: ${DEBUG:-false}
       USE_OS_KEYRING: ${USE_OS_KEYRING:-false}
+      AUTH_MODE: ${AUTH_MODE:-multiuser}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-168}
+      GUEST_WORKSPACE_TTL_HOURS: ${GUEST_WORKSPACE_TTL_HOURS:-12}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      COOKIE_SAMESITE: ${COOKIE_SAMESITE:-lax}
+      ALLOW_SELF_SIGNUP: ${ALLOW_SELF_SIGNUP:-false}
+      ALLOW_GUEST_WEB_SEARCH: ${ALLOW_GUEST_WEB_SEARCH:-false}
+      MAX_ACTIVE_GUESTS: ${MAX_ACTIVE_GUESTS:-50}
+      SANDBOX_ACCESS_CODE: ${SANDBOX_ACCESS_CODE:-}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_RUNS_PER_HOUR: ${RATE_LIMIT_RUNS_PER_HOUR:-15}
+      RATE_LIMIT_UPLOADS_PER_HOUR: ${RATE_LIMIT_UPLOADS_PER_HOUR:-20}
+      RATE_LIMIT_AUTH_PER_5MIN: ${RATE_LIMIT_AUTH_PER_5MIN:-10}
+      RATE_LIMIT_REINDEX_PER_HOUR: ${RATE_LIMIT_REINDEX_PER_HOUR:-3}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
@@ -25,6 +42,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 2g
+    pids_limit: 256
     volumes:
       - ai_research_desk_data:/app/data
     healthcheck:
@@ -49,6 +68,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 1g
+    pids_limit: 128
 
 volumes:
   ai_research_desk_data:

@@ -347,3 +347,80 @@ async def test_strict_json_schema_requires_all_fields_and_verifier_retention():
     assert [c.claim_id for c in report.claims] == ["clm_001", "clm_002", "clm_003"]
     assert report.claims[1].support_status == "partially_supported"
     assert "Retained from analyst extraction" in report.claims[1].verification_notes
+
+
+@pytest.mark.asyncio
+async def test_broad_collection_query_detection_and_overview_fallback():
+    from app.crews.flow import _is_broad_collection_query
+
+    # All 4 starter-chip prompts must be recognized as broad collection queries
+    assert _is_broad_collection_query(
+        "Summarize the attached documents into clear main points, supporting each point with concrete evidence and details."
+    ) is True
+    assert _is_broad_collection_query(
+        "Compare the key claims, methods, and recommendations across the attached sources. Highlight agreements and contradictions."
+    ) is True
+    assert _is_broad_collection_query(
+        "Identify key risks, limitations, prerequisites, and unanswered gaps in the attached documents."
+    ) is True
+    assert _is_broad_collection_query(
+        "Extract the most important specific numbers, dates, names, and rules stated in the attached documents."
+    ) is True
+
+    # Specific factoid / unanswerable questions must NOT trigger overview fallback
+    assert _is_broad_collection_query(
+        "What are Nimbus Storage's HIPAA and FedRAMP certification audit dates?"
+    ) is False
+    assert _is_broad_collection_query(
+        "Does Helios support quantum entanglement encryption?"
+    ) is False
+
+    # Round-robin overview covers multiple documents and deduplicates parent_id
+    ws_id = f"ws_{uuid.uuid4().hex[:8]}"
+    col_id = f"col_{uuid.uuid4().hex[:8]}"
+    doc_a = f"doc_{uuid.uuid4().hex[:8]}"
+    doc_b = f"doc_{uuid.uuid4().hex[:8]}"
+    async with AsyncSessionLocal() as session:
+        session.add(WorkspaceEntity(id=ws_id, name="Overview WS"))
+        session.add(CollectionEntity(id=col_id, workspace_id=ws_id, name="Overview Col"))
+        session.add(DocumentEntity(
+            id=doc_a, collection_id=col_id, filename="spec.pdf",
+            content_hash=f"hash_{uuid.uuid4().hex}", word_count=40, chunk_count=2,
+        ))
+        session.add(DocumentEntity(
+            id=doc_b, collection_id=col_id, filename="policy.docx",
+            content_hash=f"hash_{uuid.uuid4().hex}", word_count=20, chunk_count=1,
+        ))
+        session.add(ChunkEntity(
+            id=f"{doc_a}_chk_000", document_id=doc_a, collection_id=col_id,
+            chunk_index=0, locator="spec.pdf > Pricing",
+            text="Short child text.",
+            metadata_json=json.dumps({
+                "parent_id": "p_1",
+                "parent_text": "Expanded parent passage describing pricing and refund terms in full.",
+            }),
+        ))
+        session.add(ChunkEntity(
+            id=f"{doc_a}_chk_001", document_id=doc_a, collection_id=col_id,
+            chunk_index=1, locator="spec.pdf > Pricing",
+            text="Duplicate sibling child.",
+            metadata_json=json.dumps({
+                "parent_id": "p_1",
+                "parent_text": "Expanded parent passage describing pricing and refund terms in full.",
+            }),
+        ))
+        session.add(ChunkEntity(
+            id=f"{doc_b}_chk_000", document_id=doc_b, collection_id=col_id,
+            chunk_index=0, locator="policy.docx > Refunds",
+            text="Refund window is 14 days effective Q2 2026.",
+            metadata_json=json.dumps({}),
+        ))
+        await session.commit()
+
+        overview = await HybridSearchService.fetch_collection_overview(session, col_id, top_k=5)
+
+    assert len(overview) == 2
+    assert {item.source_title for item in overview} == {"spec.pdf", "policy.docx"}
+    assert all(item.retrieval_method == "collection_overview" for item in overview)
+    spec_item = next(item for item in overview if item.source_title == "spec.pdf")
+    assert "Expanded parent passage" in spec_item.passage

@@ -11,6 +11,7 @@ backend/.env
 .env
 .env.local
 .env.*.local
+*.env
 frontend/.env
 frontend/.env.*
 frontend/node_modules

@@ -36,10 +36,13 @@ os.environ["DEBUG"] = "false"
 os.environ["USE_OS_KEYRING"] = "false"
 os.environ["GEMINI_API_KEY"] = ""
 os.environ["TAVILY_API_KEY"] = ""
+os.environ["AUTH_MODE"] = "local"
+os.environ["RATE_LIMIT_ENABLED"] = "false"
 
 from app.core.config import settings
 from app.core.database import engine, init_db
 from app.crews.flow import LLMClient
+from app.services.rate_limit import rate_limiter
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -66,9 +69,28 @@ def restore_settings_and_cache():
         "openai_compat_api_key": settings.openai_compat_api_key,
         "openai_compat_model": settings.openai_compat_model,
         "openai_compat_embedding_model": settings.openai_compat_embedding_model,
+        "auth_mode": settings.auth_mode,
+        "session_ttl_hours": settings.session_ttl_hours,
+        "guest_workspace_ttl_hours": settings.guest_workspace_ttl_hours,
+        "cookie_secure": settings.cookie_secure,
+        "cookie_samesite": settings.cookie_samesite,
+        "allow_self_signup": settings.allow_self_signup,
+        "allow_guest_web_search": settings.allow_guest_web_search,
+        "max_active_guests": settings.max_active_guests,
+        "sandbox_access_code": settings.sandbox_access_code,
+        "bootstrap_admin_username": settings.bootstrap_admin_username,
+        "bootstrap_admin_password": settings.bootstrap_admin_password,
+        "trusted_proxy_ips": list(settings.trusted_proxy_ips),
+        "rate_limit_enabled": settings.rate_limit_enabled,
+        "rate_limit_runs_per_hour": settings.rate_limit_runs_per_hour,
+        "rate_limit_uploads_per_hour": settings.rate_limit_uploads_per_hour,
+        "rate_limit_auth_per_5min": settings.rate_limit_auth_per_5min,
+        "rate_limit_reindex_per_hour": settings.rate_limit_reindex_per_hour,
     }
     LLMClient.reset_model_cache()
+    rate_limiter.reset()
     yield
     for key, value in snapshot.items():
         setattr(settings, key, value)
     LLMClient.reset_model_cache()
+    rate_limiter.reset()

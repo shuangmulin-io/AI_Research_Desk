@@ -4,7 +4,39 @@ export interface Workspace {
   id: string;
   name: string;
   description: string;
-  created_at: string;
+  owner_id?: string | null;
+  is_demo_public?: boolean;
+  read_only?: boolean;
+  created_at?: string;
+}
+
+export type AuthMode = "local" | "multiuser";
+export type UserRole = "admin" | "user" | "guest";
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  role: UserRole;
+  is_guest: boolean;
+  expires_at: string | null;
+}
+
+export interface AuthMeResponse {
+  auth_mode: AuthMode;
+  authenticated: boolean;
+  user: AuthUser | null;
+  has_admin: boolean;
+  allow_self_signup: boolean;
+  allow_guest_web_search?: boolean;
+  sandbox_code_required: boolean;
+  guest_ttl_hours: number;
+}
+
+export interface GuestSandboxResponse {
+  status: string;
+  user: AuthUser;
+  workspace: Workspace;
+  collection: Collection;
 }
 
 export interface Collection {
@@ -238,7 +270,7 @@ export interface PaginatedResponse<T> {
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, { credentials: "include", ...init });
   if (!res.ok) {
     let message = `Request failed (HTTP ${res.status})`;
     try {
@@ -253,7 +285,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 async function fetchPaginated<T>(url: string, init?: RequestInit): Promise<PaginatedResponse<T>> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, { credentials: "include", ...init });
   if (!res.ok) {
     let message = `Request failed (HTTP ${res.status})`;
     try {
@@ -273,6 +305,55 @@ async function fetchPaginated<T>(url: string, init?: RequestInit): Promise<Pagin
 }
 
 export const api = {
+  async getAuthMe(): Promise<AuthMeResponse> {
+    return fetchJson<AuthMeResponse>(`${API_BASE_URL}/auth/me?_t=${Date.now()}`, {
+      cache: "no-store",
+    });
+  },
+
+  async register(username: string, password: string): Promise<{ status: string; user: AuthUser }> {
+    return fetchJson(`${API_BASE_URL}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+  },
+
+  async login(username: string, password: string): Promise<{ status: string; user: AuthUser }> {
+    return fetchJson(`${API_BASE_URL}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+  },
+
+  async startGuestSandbox(accessCode?: string): Promise<GuestSandboxResponse> {
+    return fetchJson<GuestSandboxResponse>(`${API_BASE_URL}/auth/guest-sandbox`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ access_code: accessCode || undefined }),
+    });
+  },
+
+  async logout(deleteSandbox: boolean = false): Promise<{ status: string; deleted_sandbox: boolean }> {
+    return fetchJson(`${API_BASE_URL}/auth/logout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delete_sandbox: deleteSandbox }),
+    });
+  },
+
+  async setWorkspaceDemoVisibility(
+    workspaceId: string,
+    isDemoPublic: boolean
+  ): Promise<{ id: string; name: string; is_demo_public: boolean }> {
+    return fetchJson(`${API_BASE_URL}/workspaces/${encodeURIComponent(workspaceId)}/demo-visibility`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_demo_public: isDemoPublic }),
+    });
+  },
+
   async getHealth() {
     return fetchJson<any>(`${API_BASE_URL}/health?_t=${Date.now()}`, { cache: "no-store" });
   },
@@ -368,6 +449,7 @@ export const api = {
     formData.append("file", file);
     const res = await fetch(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/upload`, {
       method: "POST",
+      credentials: "include",
       body: formData,
     });
     if (!res.ok) {

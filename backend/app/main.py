@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -16,13 +18,50 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app.api.router import api_router
 from app.core.config import settings
-from app.core.database import init_db
+from app.core.database import AsyncSessionLocal, init_db
+from app.services.auth import AuthService
+
+logger = logging.getLogger(__name__)
+_GUEST_PURGE_INTERVAL_SECONDS = 900.0  # 15 minutes
+
+
+async def _periodic_guest_purge() -> None:
+    while True:
+        await asyncio.sleep(_GUEST_PURGE_INTERVAL_SECONDS)
+        try:
+            async with AsyncSessionLocal() as session:
+                await AuthService.purge_expired_guests(session, force=True)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Periodic guest purge failed: %s", type(exc).__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    yield
+    if settings.auth_mode == "local":
+        logger.warning(
+            "AUTH_MODE=local is active — authentication, RBAC isolation, and rate limiting are disabled. "
+            "Use AUTH_MODE=multiuser for any LAN or public deployment."
+        )
+    async with AsyncSessionLocal() as session:
+        await AuthService.bootstrap_admin_if_configured(session)
+        await AuthService.purge_expired_guests(session, force=True)
+    purge_task = (
+        asyncio.create_task(_periodic_guest_purge())
+        if settings.auth_mode == "multiuser"
+        else None
+    )
+    try:
+        yield
+    finally:
+        if purge_task is not None:
+            purge_task.cancel()
+            try:
+                await purge_task
+            except asyncio.CancelledError:
+                pass
 
 
 def create_app(debug: Optional[bool] = None) -> FastAPI:
@@ -46,19 +85,20 @@ def create_app(debug: Optional[bool] = None) -> FastAPI:
 
     application.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
-    allowed_origins = [
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ]
     custom_origins = os.getenv("ALLOWED_ORIGINS", "")
-    if custom_origins:
-        allowed_origins.extend(
-            [
-                o.strip().rstrip("/")
-                for o in custom_origins.split(",")
-                if o.strip() and o.strip() != "*"
-            ]
-        )
+    parsed_custom_origins = [
+        o.strip().rstrip("/")
+        for o in custom_origins.split(",")
+        if o.strip() and o.strip() != "*"
+    ]
+    if parsed_custom_origins and not is_debug:
+        allowed_origins = parsed_custom_origins
+    else:
+        allowed_origins = [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            *parsed_custom_origins,
+        ]
     allowed_origins_set = {o.rstrip("/").lower() for o in allowed_origins}
 
     application.add_middleware(
@@ -67,7 +107,15 @@ def create_app(debug: Optional[bool] = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "Authorization", "Accept", "Cache-Control"],
-        expose_headers=["X-Total-Count", "X-Has-More", "X-Limit", "X-Offset"],
+        expose_headers=[
+            "X-Total-Count",
+            "X-Has-More",
+            "X-Limit",
+            "X-Offset",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "Retry-After",
+        ],
     )
 
     @application.middleware("http")
@@ -93,6 +141,10 @@ def create_app(debug: Optional[bool] = None) -> FastAPI:
     @application.middleware("http")
     async def add_security_headers(request, call_next):
         response = await call_next(request)
+        rl_headers = getattr(request.state, "rate_limit_headers", None)
+        if rl_headers:
+            for k, v in rl_headers.items():
+                response.headers.setdefault(k, v)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")

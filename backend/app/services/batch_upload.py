@@ -21,6 +21,13 @@ class BatchUploadManager:
     def active_batch_count(self) -> int:
         return sum(1 for j in self._jobs.values() if j.get("status") == "running")
 
+    def active_batch_count_for_user(self, user_id: str) -> int:
+        return sum(
+            1
+            for j in self._jobs.values()
+            if j.get("status") == "running" and j.get("owner_user_id") == user_id
+        )
+
     def try_reserve_slot(self) -> bool:
         if self.active_batch_count() + self._reserved_slots >= MAX_CONCURRENT_BATCHES:
             return False
@@ -59,7 +66,14 @@ class BatchUploadManager:
                 self._created_at.pop(bid, None)
         return len(stale_ids)
 
-    def create_batch(self, collection_id: str, filenames: List[str], *, from_reservation: bool = False) -> Dict[str, Any]:
+    def create_batch(
+        self,
+        collection_id: str,
+        filenames: List[str],
+        *,
+        from_reservation: bool = False,
+        owner_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if from_reservation and self._reserved_slots > 0:
             self._reserved_slots -= 1
         self.cleanup_stale()
@@ -79,6 +93,7 @@ class BatchUploadManager:
         job: Dict[str, Any] = {
             "batch_id": batch_id,
             "collection_id": collection_id,
+            "owner_user_id": owner_user_id,
             "status": "running",
             "total_files": len(files),
             "completed_files": 0,

@@ -4,13 +4,41 @@ from sqlalchemy.orm import declarative_base, relationship
 
 Base = declarative_base()
 
+class UserEntity(Base):
+    __tablename__ = "users"
+    id = Column(String(36), primary_key=True)
+    username = Column(String(64), nullable=False, unique=True, index=True)
+    password_hash = Column(String(255), nullable=False)
+    role = Column(String(16), nullable=False, default="user")  # admin, user, guest
+    is_guest = Column(Boolean, nullable=False, default=False, server_default="0")
+    expires_at = Column(DateTime, nullable=True, index=True)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    sessions = relationship("UserSessionEntity", back_populates="user", cascade="all, delete-orphan")
+    workspaces = relationship("WorkspaceEntity", back_populates="owner")
+
+
+class UserSessionEntity(Base):
+    __tablename__ = "user_sessions"
+    id = Column(String(64), primary_key=True)  # SHA-256 hex digest of raw opaque session token
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    last_seen_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    user = relationship("UserEntity", back_populates="sessions")
+
+
 class WorkspaceEntity(Base):
     __tablename__ = "workspaces"
     id = Column(String(36), primary_key=True)
     name = Column(String(255), nullable=False)
     description = Column(Text, default="")
+    owner_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    is_demo_public = Column(Boolean, nullable=False, default=False, server_default="0")
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     
+    owner = relationship("UserEntity", back_populates="workspaces")
     collections = relationship("CollectionEntity", back_populates="workspace", cascade="all, delete-orphan")
 
 class CollectionEntity(Base):

@@ -292,3 +292,91 @@ class HybridSearchService:
             for item in sorted_by_score[:candidate_limit]
         ]
         return _build_expanded_evidence(ordered_fallback, fallback_method)
+
+    @classmethod
+    async def fetch_collection_overview(
+        cls,
+        session: AsyncSession,
+        collection_id: str,
+        top_k: int = 12,
+    ) -> List[EvidenceItem]:
+        """Returns round-robin representative passages across all documents in a collection for broad queries."""
+        stmt = (
+            select(ChunkEntity, DocumentEntity.filename)
+            .join(DocumentEntity, ChunkEntity.document_id == DocumentEntity.id)
+            .where(
+                ChunkEntity.collection_id == collection_id,
+                ChunkEntity.chunk_index < top_k,
+            )
+            .order_by(DocumentEntity.created_at.asc(), ChunkEntity.chunk_index.asc())
+            .limit(max(top_k * 20, 100))
+        )
+        rows = (await session.execute(stmt)).all()
+        if not rows:
+            return []
+
+        by_doc: Dict[str, List[Dict[str, Any]]] = {}
+        doc_order: List[str] = []
+        for chunk, filename in rows:
+            try:
+                meta = json.loads(chunk.metadata_json or "{}")
+                if not isinstance(meta, dict):
+                    meta = {}
+            except Exception:
+                meta = {}
+            doc_id = chunk.document_id
+            if doc_id not in by_doc:
+                by_doc[doc_id] = []
+                doc_order.append(doc_id)
+            by_doc[doc_id].append({
+                "doc_id": doc_id,
+                "filename": filename,
+                "locator": chunk.locator,
+                "text": chunk.text,
+                "parent_id": meta.get("parent_id"),
+                "parent_text": meta.get("parent_text"),
+            })
+
+        items: List[EvidenceItem] = []
+        seen_parents = set()
+        round_idx = 0
+        while len(items) < top_k:
+            added_this_round = False
+            for doc_id in doc_order:
+                doc_chunks = by_doc[doc_id]
+                if round_idx >= len(doc_chunks):
+                    continue
+                item = doc_chunks[round_idx]
+                parent_id = item.get("parent_id")
+                parent_text = item.get("parent_text")
+                dedup_key = (item["doc_id"], parent_id) if parent_id else None
+                if dedup_key is not None:
+                    if dedup_key in seen_parents:
+                        continue
+                    seen_parents.add(dedup_key)
+                passage = (
+                    parent_text
+                    if parent_text and len(parent_text) > len(item["text"])
+                    else item["text"]
+                )
+                items.append(
+                    EvidenceItem(
+                        evidence_id=f"ev_{len(items) + 1:03d}",
+                        source_id=item["doc_id"],
+                        source_title=item["filename"],
+                        source_url="",
+                        locator=item["locator"],
+                        passage=passage,
+                        retrieval_method="collection_overview",
+                        retrieval_score=1.0,
+                        source_type="internal_upload",
+                    )
+                )
+                added_this_round = True
+                if len(items) >= top_k:
+                    break
+            if not added_this_round:
+                break
+            round_idx += 1
+
+        return items

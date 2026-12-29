@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import asyncio
+import hmac
 import html as html_lib
 import httpx
 import os
@@ -15,12 +16,14 @@ from defusedxml.common import DefusedXmlException
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete, update, func
+from sqlalchemy import select, delete, or_, update, func
 
 
 from app.core.database import get_db, AsyncSessionLocal
@@ -33,7 +36,8 @@ from app.core.config import (
 )
 from app.models.entities import (
     WorkspaceEntity, CollectionEntity, DocumentEntity, ChunkEntity,
-    ResearchRunEntity, RunSpanEntity, CollectionMemoryEntity, MemoryEdgeEntity, QueryCacheEntity
+    ResearchRunEntity, RunSpanEntity, CollectionMemoryEntity, MemoryEdgeEntity, QueryCacheEntity,
+    UserEntity,
 )
 from app.models.schemas import (
     CreateWorkspaceRequest, CreateCollectionRequest, ResearchRunRequest, FinalReport, RunSpan
@@ -51,6 +55,24 @@ from app.services.graph_memory import GraphMemoryService
 from app.services.memory import MemoryService
 from app.services.query_cache import QueryCacheService
 from app.services.resilience import circuit_registry
+from app.services.auth import (
+    AuthService,
+    AuthUser,
+    authorize_collection,
+    authorize_document,
+    authorize_run,
+    authorize_workspace,
+    can_write_workspace,
+    clear_session_cookie,
+    extract_all_session_tokens,
+    extract_session_token,
+    get_optional_user,
+    require_admin,
+    require_user,
+    set_session_cookie,
+    set_user_task_canceller,
+)
+from app.services.rate_limit import enforce_rate_limit, get_client_ip
 from app.services.secrets import SecretStore, redact_sensitive_text
 from app.services.tracing import export_spans_otlp
 from app.services.web_search import PinnedOpenAICompatHTTPTransport, WebSearchService
@@ -60,8 +82,275 @@ from app.api.sse import sse_manager, TERMINAL_EVENTS
 logger = logging.getLogger(__name__)
 api_router = APIRouter()
 _active_run_tasks: Dict[str, asyncio.Task] = {}
+_active_run_owners: Dict[str, str] = {}
+_active_run_collections: Dict[str, str] = {}
+_active_reindex_collections: Set[str] = set()
+_auth_register_lock = asyncio.Lock()
+_settings_lock = asyncio.Lock()
 _env_write_lock = threading.Lock()
 MAX_CONCURRENT_RUNS = 3
+MAX_WORKSPACES_PER_USER = 3
+MAX_COLLECTIONS_PER_WORKSPACE = 10
+
+
+def _cancel_tasks_for_user(user_id: str) -> None:
+    for rid, owner in list(_active_run_owners.items()):
+        if owner == user_id:
+            task = _active_run_tasks.get(rid)
+            if task is not None and not task.done():
+                task.cancel()
+            _active_run_owners.pop(rid, None)
+            _active_run_collections.pop(rid, None)
+
+
+set_user_task_canceller(_cancel_tasks_for_user)
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=32)
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class GuestSandboxRequest(BaseModel):
+    access_code: Optional[str] = Field(default=None, max_length=128)
+
+
+class LogoutRequest(BaseModel):
+    delete_sandbox: bool = False
+
+
+class DemoVisibilityRequest(BaseModel):
+    is_demo_public: bool
+
+
+def _serialize_auth_user(user: AuthUser) -> dict:
+    return {
+        "id": user.id,
+        "username": user.username,
+        "role": user.role,
+        "is_guest": user.is_guest,
+        "expires_at": user.expires_at.isoformat() if user.expires_at else None,
+    }
+
+
+@api_router.get("/auth/me")
+async def auth_me(
+    user: Optional[AuthUser] = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    has_admin = await AuthService.has_any_admin(db)
+    return {
+        "auth_mode": settings.auth_mode,
+        "authenticated": user is not None,
+        "user": _serialize_auth_user(user) if user else None,
+        "has_admin": has_admin,
+        "allow_self_signup": settings.allow_self_signup,
+        "allow_guest_web_search": settings.allow_guest_web_search,
+        "sandbox_code_required": bool(settings.sandbox_access_code),
+        "guest_ttl_hours": settings.guest_workspace_ttl_hours,
+    }
+
+
+@api_router.post("/auth/register")
+async def auth_register(
+    req: RegisterRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    if settings.auth_mode == "local":
+        raise HTTPException(
+            status_code=400,
+            detail="Account registration is disabled in local single-user mode.",
+        )
+    enforce_rate_limit(
+        request,
+        response,
+        scope="auth_register",
+        subject=get_client_ip(request),
+        limit=settings.rate_limit_auth_per_5min,
+        window_seconds=300,
+        detail="Too many registration attempts. Please wait a few minutes.",
+    )
+    async with _auth_register_lock:
+        has_admin = await AuthService.has_any_admin(db)
+        if has_admin and not settings.allow_self_signup:
+            raise HTTPException(
+                status_code=403,
+                detail="Self-registration is disabled on this server. Start a private guest sandbox instead.",
+            )
+        assigned_role = "admin" if not has_admin else "user"
+        try:
+            user_entity = await AuthService.register_user(
+                db, req.username, req.password, role=assigned_role
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(status_code=400, detail="That username is already taken.")
+
+    for old_token in extract_all_session_tokens(request):
+        await AuthService.revoke_session(db, old_token)
+    raw_token, _ = await AuthService.create_session(db, user_entity)
+    set_session_cookie(response, raw_token, settings.session_ttl_hours * 3600)
+    return {
+        "status": "success",
+        "user": {
+            "id": user_entity.id,
+            "username": user_entity.username,
+            "role": user_entity.role,
+            "is_guest": False,
+            "expires_at": None,
+        },
+    }
+
+
+@api_router.post("/auth/login")
+async def auth_login(
+    req: LoginRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    if settings.auth_mode == "local":
+        raise HTTPException(
+            status_code=400,
+            detail="Sign-in is not needed in local single-user mode.",
+        )
+    import hashlib
+    user_bucket = hashlib.sha256((req.username or "").strip().lower().encode("utf-8")).hexdigest()[:24]
+    enforce_rate_limit(
+        request,
+        response,
+        scope="auth_login_user",
+        subject=user_bucket,
+        limit=max(10, settings.rate_limit_auth_per_5min),
+        window_seconds=900,
+        detail="Too many sign-in attempts for this account. Please wait a few minutes.",
+    )
+    enforce_rate_limit(
+        request,
+        response,
+        scope="auth_login",
+        subject=get_client_ip(request),
+        limit=settings.rate_limit_auth_per_5min,
+        window_seconds=300,
+        detail="Too many sign-in attempts. Please wait a few minutes.",
+    )
+    user_entity = await AuthService.authenticate_user(db, req.username, req.password)
+    if not user_entity:
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    for old_token in extract_all_session_tokens(request):
+        await AuthService.revoke_session(db, old_token)
+    raw_token, _ = await AuthService.create_session(db, user_entity)
+    set_session_cookie(response, raw_token, settings.session_ttl_hours * 3600)
+    return {
+        "status": "success",
+        "user": {
+            "id": user_entity.id,
+            "username": user_entity.username,
+            "role": user_entity.role,
+            "is_guest": bool(user_entity.is_guest),
+            "expires_at": user_entity.expires_at.isoformat() if user_entity.expires_at else None,
+        },
+    }
+
+
+@api_router.post("/auth/guest-sandbox")
+async def auth_guest_sandbox(
+    req: GuestSandboxRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    if settings.auth_mode == "local":
+        raise HTTPException(
+            status_code=400,
+            detail="Guest sandboxes are used in multi-user hosted mode.",
+        )
+    enforce_rate_limit(
+        request,
+        response,
+        scope="auth_guest",
+        subject=get_client_ip(request),
+        limit=settings.rate_limit_auth_per_5min,
+        window_seconds=300,
+        detail="Too many sandbox creation attempts. Please wait a few minutes.",
+    )
+    if settings.sandbox_access_code:
+        provided = (req.access_code or "").strip()
+        if not provided or not hmac.compare_digest(
+            provided.encode("utf-8"), settings.sandbox_access_code.encode("utf-8")
+        ):
+            raise HTTPException(status_code=403, detail="Invalid sandbox access code.")
+
+    active_guests = await AuthService.count_active_guests(db)
+    if active_guests >= settings.max_active_guests:
+        raise HTTPException(
+            status_code=429,
+            detail="Maximum number of active guest sandboxes reached. Please try again later.",
+        )
+
+    for old_token in extract_all_session_tokens(request):
+        await AuthService.revoke_session(db, old_token)
+    user_entity, ws_entity, col_entity = await AuthService.create_guest_sandbox(db)
+    raw_token, _ = await AuthService.create_session(
+        db, user_entity, ttl_hours=settings.guest_workspace_ttl_hours
+    )
+    set_session_cookie(response, raw_token, settings.guest_workspace_ttl_hours * 3600)
+    return {
+        "status": "success",
+        "user": {
+            "id": user_entity.id,
+            "username": user_entity.username,
+            "role": user_entity.role,
+            "is_guest": True,
+            "expires_at": user_entity.expires_at.isoformat() if user_entity.expires_at else None,
+        },
+        "workspace": {
+            "id": ws_entity.id,
+            "name": ws_entity.name,
+            "description": ws_entity.description,
+            "owner_id": ws_entity.owner_id,
+            "is_demo_public": False,
+            "read_only": False,
+        },
+        "collection": {
+            "id": col_entity.id,
+            "workspace_id": col_entity.workspace_id,
+            "name": col_entity.name,
+            "description": col_entity.description,
+            "version": int(col_entity.version or 1),
+        },
+    }
+
+
+@api_router.post("/auth/logout")
+async def auth_logout(
+    request: Request,
+    response: Response,
+    req: Optional[LogoutRequest] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    tokens = extract_all_session_tokens(request)
+    deleted_sandbox = False
+    if tokens and req and req.delete_sandbox:
+        for tok in tokens:
+            current = await AuthService.resolve_session(db, tok)
+            if current and current.is_guest:
+                deleted_sandbox = await AuthService.delete_guest_sandbox(db, current.id)
+                break
+    for tok in tokens:
+        await AuthService.revoke_session(db, tok)
+    clear_session_cookie(response)
+    return {"status": "success", "deleted_sandbox": deleted_sandbox}
 
 
 class _SafeHTMLTextExtractor(HTMLParser):
@@ -127,12 +416,63 @@ def _validate_upload_content(suffix: str, content: bytes) -> str:
     return "text/plain"
 
 @api_router.post("/workspaces")
-async def create_workspace(req: CreateWorkspaceRequest, db: AsyncSession = Depends(get_db)):
+async def create_workspace(
+    req: CreateWorkspaceRequest,
+    user: AuthUser = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if settings.auth_mode == "multiuser" and not user.is_admin:
+        ws_count = int(
+            (
+                await db.execute(
+                    select(func.count(WorkspaceEntity.id)).where(
+                        WorkspaceEntity.owner_id == user.id
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        if ws_count >= MAX_WORKSPACES_PER_USER:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Maximum of {MAX_WORKSPACES_PER_USER} workspaces per account reached.",
+            )
     ws_id = str(uuid.uuid4())
-    ws = WorkspaceEntity(id=ws_id, name=req.name, description=req.description)
+    owner_id = None if settings.auth_mode == "local" else user.id
+    ws = WorkspaceEntity(
+        id=ws_id,
+        name=req.name,
+        description=req.description,
+        owner_id=owner_id,
+        is_demo_public=False,
+    )
     db.add(ws)
     await db.commit()
-    return {"id": ws_id, "name": req.name, "description": req.description}
+    return {
+        "id": ws_id,
+        "name": req.name,
+        "description": req.description,
+        "owner_id": owner_id,
+        "is_demo_public": False,
+        "read_only": False,
+    }
+
+
+@api_router.post("/workspaces/{workspace_id}/demo-visibility")
+async def update_workspace_demo_visibility(
+    workspace_id: str,
+    req: DemoVisibilityRequest,
+    admin: AuthUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    ws = await authorize_workspace(db, workspace_id, admin, write=True)
+    ws.is_demo_public = bool(req.is_demo_public)
+    await db.commit()
+    return {
+        "id": ws.id,
+        "name": ws.name,
+        "is_demo_public": bool(ws.is_demo_public),
+    }
 
 def _set_pagination_headers(
     response: Response, total: int, limit: int, offset: int, returned_count: int
@@ -148,22 +488,65 @@ async def list_workspaces(
     response: Response,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    user: Optional[AuthUser] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
-    total = int((await db.execute(select(func.count(WorkspaceEntity.id)))).scalar_one() or 0)
-    stmt = (
-        select(WorkspaceEntity)
-        .order_by(WorkspaceEntity.created_at.desc())
-        .limit(limit)
-        .offset(offset)
-    )
+    count_stmt = select(func.count(WorkspaceEntity.id))
+    stmt = select(WorkspaceEntity)
+    if settings.auth_mode == "multiuser":
+        if user is None:
+            cond = WorkspaceEntity.is_demo_public.is_(True)
+            count_stmt = count_stmt.where(cond)
+            stmt = stmt.where(cond)
+        elif not user.is_admin:
+            cond = or_(
+                WorkspaceEntity.owner_id == user.id,
+                WorkspaceEntity.is_demo_public.is_(True),
+            )
+            count_stmt = count_stmt.where(cond)
+            stmt = stmt.where(cond)
+
+    total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    stmt = stmt.order_by(WorkspaceEntity.created_at.desc()).limit(limit).offset(offset)
     res = await db.execute(stmt)
     workspaces = res.scalars().all()
     _set_pagination_headers(response, total, limit, offset, len(workspaces))
-    return [{"id": w.id, "name": w.name, "description": w.description, "created_at": w.created_at} for w in workspaces]
+    return [
+        {
+            "id": w.id,
+            "name": w.name,
+            "description": w.description,
+            "owner_id": w.owner_id,
+            "is_demo_public": bool(w.is_demo_public),
+            "read_only": not can_write_workspace(w, user),
+            "created_at": w.created_at,
+        }
+        for w in workspaces
+    ]
 
 @api_router.post("/collections")
-async def create_collection(req: CreateCollectionRequest, db: AsyncSession = Depends(get_db)):
+async def create_collection(
+    req: CreateCollectionRequest,
+    user: AuthUser = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await authorize_workspace(db, req.workspace_id, user, write=True)
+    if settings.auth_mode == "multiuser" and not user.is_admin:
+        col_count = int(
+            (
+                await db.execute(
+                    select(func.count(CollectionEntity.id)).where(
+                        CollectionEntity.workspace_id == req.workspace_id
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        if col_count >= MAX_COLLECTIONS_PER_WORKSPACE:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Maximum of {MAX_COLLECTIONS_PER_WORKSPACE} collections per workspace reached.",
+            )
     col_id = str(uuid.uuid4())
     col = CollectionEntity(id=col_id, workspace_id=req.workspace_id, name=req.name, description=req.description)
     db.add(col)
@@ -176,13 +559,32 @@ async def list_collections(
     workspace_id: str = Query(None),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    user: Optional[AuthUser] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
     count_stmt = select(func.count(CollectionEntity.id))
     stmt = select(CollectionEntity)
     if workspace_id:
+        await authorize_workspace(db, workspace_id, user, write=False)
         count_stmt = count_stmt.where(CollectionEntity.workspace_id == workspace_id)
         stmt = stmt.where(CollectionEntity.workspace_id == workspace_id)
+    elif settings.auth_mode == "multiuser" and (user is None or not user.is_admin):
+        count_stmt = count_stmt.join(
+            WorkspaceEntity, CollectionEntity.workspace_id == WorkspaceEntity.id
+        )
+        stmt = stmt.join(
+            WorkspaceEntity, CollectionEntity.workspace_id == WorkspaceEntity.id
+        )
+        if user is None:
+            cond = WorkspaceEntity.is_demo_public.is_(True)
+        else:
+            cond = or_(
+                WorkspaceEntity.owner_id == user.id,
+                WorkspaceEntity.is_demo_public.is_(True),
+            )
+        count_stmt = count_stmt.where(cond)
+        stmt = stmt.where(cond)
+
     total = int((await db.execute(count_stmt)).scalar_one() or 0)
     stmt = stmt.order_by(CollectionEntity.created_at.desc()).limit(limit).offset(offset)
     res = await db.execute(stmt)
@@ -333,13 +735,22 @@ async def _ingest_validated_file(
 @api_router.post("/collections/{collection_id}/upload")
 async def upload_document(
     collection_id: str,
+    request: Request,
+    response: Response,
     file: UploadFile = File(...),
-    db: AsyncSession = Depends(get_db)
+    user: AuthUser = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    col_stmt = select(CollectionEntity).where(CollectionEntity.id == collection_id)
-    col_res = await db.execute(col_stmt)
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    await authorize_collection(db, collection_id, user, write=True)
+    enforce_rate_limit(
+        request,
+        response,
+        scope="uploads",
+        subject=user.id if not user.is_admin else get_client_ip(request),
+        limit=settings.rate_limit_uploads_per_hour,
+        window_seconds=3600,
+        detail="Upload rate limit reached for this hour. Please try again later.",
+    )
 
     raw_filename = file.filename or "document.txt"
     suffix = Path(raw_filename).suffix.lower()
@@ -379,18 +790,38 @@ async def upload_document(
 @api_router.post("/collections/{collection_id}/upload-batch", status_code=202)
 async def upload_documents_batch(
     collection_id: str,
+    request: Request,
+    response: Response,
     files: List[UploadFile] = File(...),
+    user: AuthUser = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if (
-        await db.execute(select(CollectionEntity).where(CollectionEntity.id == collection_id))
-    ).scalar_one_or_none() is None:
-        raise HTTPException(status_code=404, detail="Collection not found")
-
+    await authorize_collection(db, collection_id, user, write=True)
     if not files or len(files) > MAX_BATCH_FILES:
         raise HTTPException(
             status_code=400,
             detail=f"Batch upload requires between 1 and {MAX_BATCH_FILES} files.",
+        )
+
+    enforce_rate_limit(
+        request,
+        response,
+        scope="uploads",
+        subject=user.id if not user.is_admin else get_client_ip(request),
+        limit=settings.rate_limit_uploads_per_hour,
+        window_seconds=3600,
+        cost=len(files),
+        detail="Upload rate limit reached for this hour. Please try again later.",
+    )
+
+    if (
+        settings.auth_mode == "multiuser"
+        and not user.is_admin
+        and batch_upload_manager.active_batch_count_for_user(user.id) >= 1
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail="You already have an active batch upload. Please wait for it to finish.",
         )
 
     if not batch_upload_manager.try_reserve_slot():
@@ -499,7 +930,12 @@ async def upload_documents_batch(
                 "staged_path": staged_path,
             })
 
-        job = batch_upload_manager.create_batch(collection_id, filenames, from_reservation=True)
+        job = batch_upload_manager.create_batch(
+            collection_id,
+            filenames,
+            from_reservation=True,
+            owner_user_id=user.id,
+        )
         batch_created = True
         batch_id = job["batch_id"]
     finally:
@@ -595,18 +1031,28 @@ async def upload_documents_batch(
 
 
 @api_router.get("/uploads/batches/{batch_id}")
-async def get_batch_upload_status(batch_id: str):
+async def get_batch_upload_status(
+    batch_id: str,
+    user: AuthUser = Depends(require_user),
+):
     job = batch_upload_manager.get_batch(batch_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Batch upload job not found")
+    if settings.auth_mode == "multiuser" and not user.is_admin and job.get("owner_user_id") != user.id:
+        raise HTTPException(status_code=403, detail="Access to this batch upload is denied.")
     return job
 
 
 @api_router.get("/uploads/batches/{batch_id}/stream")
-async def stream_batch_upload(batch_id: str):
+async def stream_batch_upload(
+    batch_id: str,
+    user: AuthUser = Depends(require_user),
+):
     job = batch_upload_manager.get_batch(batch_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Batch upload job not found")
+    if settings.auth_mode == "multiuser" and not user.is_admin and job.get("owner_user_id") != user.id:
+        raise HTTPException(status_code=403, detail="Access to this batch upload is denied.")
 
     q = batch_upload_manager.get_stream(batch_id)
     if q is None or (job.get("status") == "completed" and q.empty()):
@@ -655,18 +1101,37 @@ class IngestUrlRequest(BaseModel):
 async def ingest_url_document(
     collection_id: str,
     req: IngestUrlRequest,
+    request: Request,
+    response: Response,
+    user: AuthUser = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    col_stmt = select(CollectionEntity).where(CollectionEntity.id == collection_id)
-    col_res = await db.execute(col_stmt)
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    await authorize_collection(db, collection_id, user, write=True)
+    enforce_rate_limit(
+        request,
+        response,
+        scope="uploads",
+        subject=user.id if not user.is_admin else get_client_ip(request),
+        limit=settings.rate_limit_uploads_per_hour,
+        window_seconds=3600,
+        detail="Upload rate limit reached for this hour. Please try again later.",
+    )
 
     clean_url = (req.url or "").strip()
-    if not clean_url or not await WebSearchService.is_safe_public_url_async(clean_url):
+    try:
+        parsed_ingest_url = urlparse(clean_url)
+    except Exception:
+        parsed_ingest_url = None
+    if (
+        not clean_url
+        or parsed_ingest_url is None
+        or parsed_ingest_url.username is not None
+        or parsed_ingest_url.password is not None
+        or not await WebSearchService.is_safe_public_url_async(clean_url)
+    ):
         raise HTTPException(
             status_code=400,
-            detail="Invalid or disallowed URL. Provide a public http:// or https:// URL.",
+            detail="Invalid or disallowed URL. Provide a public http:// or https:// URL without embedded credentials.",
         )
 
     html = await WebSearchService._safe_fetch_html(clean_url)
@@ -767,8 +1232,10 @@ async def list_documents(
     response: Response,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    user: Optional[AuthUser] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await authorize_collection(db, collection_id, user, write=False)
     total = int(
         (
             await db.execute(
@@ -801,13 +1268,11 @@ async def list_documents(
 
 @api_router.get("/collections/{collection_id}/embedding-status")
 async def get_collection_embedding_status(
-    collection_id: str, db: AsyncSession = Depends(get_db)
+    collection_id: str,
+    user: Optional[AuthUser] = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    col_res = await db.execute(
-        select(CollectionEntity).where(CollectionEntity.id == collection_id)
-    )
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    await authorize_collection(db, collection_id, user, write=False)
 
     rows = (
         await db.execute(
@@ -868,12 +1333,36 @@ async def get_collection_embedding_status(
 
 
 @api_router.post("/collections/{collection_id}/reindex")
-async def reindex_collection(collection_id: str, db: AsyncSession = Depends(get_db)):
-    col_res = await db.execute(
-        select(CollectionEntity).where(CollectionEntity.id == collection_id)
+async def reindex_collection(
+    collection_id: str,
+    request: Request,
+    response: Response,
+    user: AuthUser = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await authorize_collection(db, collection_id, user, write=True)
+    enforce_rate_limit(
+        request,
+        response,
+        scope="reindex",
+        subject=user.id if not user.is_admin else get_client_ip(request),
+        limit=settings.rate_limit_reindex_per_hour,
+        window_seconds=3600,
+        detail="Re-index rate limit reached for this hour. Please try again later.",
     )
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    if collection_id in _active_reindex_collections:
+        raise HTTPException(
+            status_code=409,
+            detail="This collection is already being re-indexed. Please wait.",
+        )
+    _active_reindex_collections.add(collection_id)
+    try:
+        return await _perform_reindex_collection(collection_id, db)
+    finally:
+        _active_reindex_collections.discard(collection_id)
+
+
+async def _perform_reindex_collection(collection_id: str, db: AsyncSession) -> dict:
 
     t0 = time.perf_counter()
     stmt = (
@@ -934,13 +1423,10 @@ async def get_document_preview(
     locator: Optional[str] = Query(default=None, max_length=300),
     section_offset: int = Query(0, ge=0),
     section_limit: int = Query(100, ge=1, le=200),
+    user: Optional[AuthUser] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
-    doc = (
-        await db.execute(select(DocumentEntity).where(DocumentEntity.id == document_id))
-    ).scalar_one_or_none()
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found")
+    doc, _, _ = await authorize_document(db, document_id, user, write=False)
 
     chunks = (
         await db.execute(
@@ -961,12 +1447,12 @@ async def get_document_preview(
 
 
 @api_router.delete("/documents/{document_id}")
-async def delete_document(document_id: str, db: AsyncSession = Depends(get_db)):
-    stmt = select(DocumentEntity).where(DocumentEntity.id == document_id)
-    res = await db.execute(stmt)
-    doc = res.scalar_one_or_none()
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found")
+async def delete_document(
+    document_id: str,
+    user: AuthUser = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    doc, _, _ = await authorize_document(db, document_id, user, write=True)
 
     doc_filename = doc.filename
     doc_mime = doc.mime_type
@@ -999,26 +1485,20 @@ async def delete_document(document_id: str, db: AsyncSession = Depends(get_db)):
 @api_router.get("/collections/{collection_id}/cache/stats")
 async def get_collection_cache_stats(
     collection_id: str,
+    user: Optional[AuthUser] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
-    col_res = await db.execute(
-        select(CollectionEntity).where(CollectionEntity.id == collection_id)
-    )
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    await authorize_collection(db, collection_id, user, write=False)
     return await QueryCacheService.get_stats(db, collection_id)
 
 
 @api_router.delete("/collections/{collection_id}/cache")
 async def clear_collection_cache(
     collection_id: str,
+    user: AuthUser = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    col_res = await db.execute(
-        select(CollectionEntity).where(CollectionEntity.id == collection_id)
-    )
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    await authorize_collection(db, collection_id, user, write=True)
     deleted_count = await QueryCacheService.clear(db, collection_id)
     await db.commit()
     return {"status": "success", "deleted_entries": deleted_count}
@@ -1029,13 +1509,10 @@ async def get_collection_graph(
     collection_id: str,
     q: Optional[str] = Query(default=None, max_length=500),
     limit: int = Query(200, ge=1, le=600),
+    user: Optional[AuthUser] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
-    col_res = await db.execute(
-        select(CollectionEntity).where(CollectionEntity.id == collection_id)
-    )
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    await authorize_collection(db, collection_id, user, write=False)
     return await GraphMemoryService.get_collection_graph(
         db, collection_id, query=q, limit=limit
     )
@@ -1044,13 +1521,10 @@ async def get_collection_graph(
 @api_router.delete("/collections/{collection_id}/graph")
 async def clear_collection_graph(
     collection_id: str,
+    user: AuthUser = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    col_res = await db.execute(
-        select(CollectionEntity).where(CollectionEntity.id == collection_id)
-    )
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    await authorize_collection(db, collection_id, user, write=True)
     deleted_edges = await GraphMemoryService.clear_collection_graph(db, collection_id)
     await db.commit()
     return {"status": "success", "deleted_edges": deleted_edges}
@@ -1060,13 +1534,10 @@ async def clear_collection_graph(
 async def list_collection_memories(
     collection_id: str,
     limit: int = Query(100, ge=1, le=500),
+    user: Optional[AuthUser] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
-    col_res = await db.execute(
-        select(CollectionEntity).where(CollectionEntity.id == collection_id)
-    )
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    await authorize_collection(db, collection_id, user, write=False)
     items = await MemoryService.list_memories(db, collection_id, limit=limit)
     return {
         "collection_id": collection_id,
@@ -1079,8 +1550,10 @@ async def list_collection_memories(
 async def delete_collection_memory(
     collection_id: str,
     memory_id: str,
+    user: AuthUser = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await authorize_collection(db, collection_id, user, write=True)
     deleted = await MemoryService.delete_memory(db, collection_id, memory_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Memory entry not found")
@@ -1091,13 +1564,10 @@ async def delete_collection_memory(
 @api_router.delete("/collections/{collection_id}/memories")
 async def clear_collection_memories(
     collection_id: str,
+    user: AuthUser = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    col_res = await db.execute(
-        select(CollectionEntity).where(CollectionEntity.id == collection_id)
-    )
-    if not col_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Collection not found")
+    await authorize_collection(db, collection_id, user, write=True)
     deleted_count = await MemoryService.clear_collection_memories(db, collection_id)
     await db.commit()
     return {"status": "success", "deleted_count": deleted_count}
@@ -1173,13 +1643,33 @@ def _schedule_otlp_export(run_id: str, trace_out: dict, spans: List[RunSpan]) ->
 
 
 @api_router.post("/research/run")
-async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends(get_db)):
-    # Validate collection existence synchronously before launching background work
-    col_stmt = select(CollectionEntity).where(CollectionEntity.id == req.collection_id)
-    col_res = await db.execute(col_stmt)
-    collection = col_res.scalar_one_or_none()
-    if not collection:
-        raise HTTPException(status_code=404, detail="Collection not found")
+async def start_research_run(
+    req: ResearchRunRequest,
+    request: Request,
+    response: Response,
+    user: AuthUser = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    collection, _ = await authorize_collection(db, req.collection_id, user, write=True)
+    if (
+        settings.auth_mode == "multiuser"
+        and user.is_guest
+        and req.enable_web_search
+        and not settings.allow_guest_web_search
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Live web search is disabled in guest sandboxes.",
+        )
+    enforce_rate_limit(
+        request,
+        response,
+        scope="runs",
+        subject=user.id if not user.is_admin else get_client_ip(request),
+        limit=settings.rate_limit_runs_per_hour,
+        window_seconds=3600,
+        detail="Research run rate limit reached for this hour. Please wait before running another investigation.",
+    )
 
     collection_version = int(collection.version or 1)
     active_mode = settings.app_mode
@@ -1251,17 +1741,33 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
             )
             return {"run_id": run_id, "status": "completed", "cached": True}
 
-    # Prune completed tasks and enforce concurrency limit
+    # Prune completed tasks and enforce concurrency limits (per-user & global, with admin reserve)
     finished_ids = [rid for rid, t in _active_run_tasks.items() if t.done()]
     for rid in finished_ids:
         _active_run_tasks.pop(rid, None)
-    if len(_active_run_tasks) >= MAX_CONCURRENT_RUNS:
+        _active_run_owners.pop(rid, None)
+        _active_run_collections.pop(rid, None)
+    if settings.auth_mode == "multiuser" and not user.is_admin:
+        user_active = sum(1 for owner in _active_run_owners.values() if owner == user.id)
+        if user_active >= 1:
+            raise HTTPException(
+                status_code=429,
+                detail="You already have an active research run. Please wait for it to finish.",
+            )
+        if len(_active_run_tasks) >= MAX_CONCURRENT_RUNS:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many concurrent research runs active. Please wait for a run to finish.",
+            )
+    elif len(_active_run_tasks) >= (MAX_CONCURRENT_RUNS + (1 if settings.auth_mode == "multiuser" else 0)):
         raise HTTPException(
             status_code=429,
             detail="Too many concurrent research runs active. Please wait for a run to finish.",
         )
 
     stream_q = sse_manager.create_stream(run_id, active_run_ids=set(_active_run_tasks.keys()))
+    _active_run_owners[run_id] = user.id
+    _active_run_collections[run_id] = req.collection_id
 
     async def background_task():
         loop = asyncio.get_running_loop()
@@ -1383,6 +1889,8 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
             await sse_manager.emit(run_id, "run_failed", {"error": err_msg})
         finally:
             _active_run_tasks.pop(run_id, None)
+            _active_run_owners.pop(run_id, None)
+            _active_run_collections.pop(run_id, None)
 
     task = asyncio.create_task(background_task())
     _active_run_tasks[run_id] = task
@@ -1390,7 +1898,18 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
 
 
 @api_router.post("/research/runs/{run_id}/cancel")
-async def cancel_research_run(run_id: str):
+async def cancel_research_run(
+    run_id: str,
+    user: AuthUser = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    owner_id = _active_run_owners.get(run_id)
+    if settings.auth_mode == "multiuser" and not user.is_admin:
+        if owner_id is not None:
+            if owner_id != user.id:
+                raise HTTPException(status_code=403, detail="Access to this research run is denied.")
+        else:
+            await authorize_run(db, run_id, user, write=True)
     task = _active_run_tasks.get(run_id)
     if task is not None and not task.done():
         task.cancel()
@@ -1404,8 +1923,10 @@ async def list_collection_runs(
     response: Response,
     limit: int = Query(20, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    user: Optional[AuthUser] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await authorize_collection(db, collection_id, user, write=False)
     total = int(
         (
             await db.execute(
@@ -1440,12 +1961,12 @@ async def list_collection_runs(
 
 
 @api_router.delete("/research/runs/{run_id}")
-async def delete_research_run(run_id: str, db: AsyncSession = Depends(get_db)):
-    stmt = select(ResearchRunEntity).where(ResearchRunEntity.id == run_id)
-    res = await db.execute(stmt)
-    run = res.scalar_one_or_none()
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+async def delete_research_run(
+    run_id: str,
+    user: AuthUser = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    run, _, _ = await authorize_run(db, run_id, user, write=True)
     await db.execute(
         update(CollectionMemoryEntity)
         .where(CollectionMemoryEntity.source_run_id == run_id)
@@ -1456,7 +1977,23 @@ async def delete_research_run(run_id: str, db: AsyncSession = Depends(get_db)):
     return {"status": "success", "deleted_run_id": run_id}
 
 @api_router.get("/research/stream/{run_id}")
-async def stream_research_events(run_id: str):
+async def stream_research_events(
+    run_id: str,
+    user: Optional[AuthUser] = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if settings.auth_mode == "multiuser":
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required to subscribe to live research streams.",
+            )
+        owner_id = _active_run_owners.get(run_id)
+        if owner_id is not None:
+            if not user.is_admin and owner_id != user.id:
+                raise HTTPException(status_code=403, detail="Access to this research stream is denied.")
+        else:
+            await authorize_run(db, run_id, user, write=True)
     stream_q = sse_manager.get_stream(run_id)
     if stream_q is None:
         raise HTTPException(status_code=404, detail="Research stream not found")
@@ -1476,16 +2013,19 @@ async def stream_research_events(run_id: str):
                     break
         finally:
             sse_manager.close_stream(run_id)
+            if run_id not in _active_run_tasks:
+                _active_run_owners.pop(run_id, None)
+                _active_run_collections.pop(run_id, None)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 @api_router.get("/research/runs/{run_id}")
-async def get_research_run(run_id: str, db: AsyncSession = Depends(get_db)):
-    stmt = select(ResearchRunEntity).where(ResearchRunEntity.id == run_id)
-    res = await db.execute(stmt)
-    run = res.scalar_one_or_none()
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+async def get_research_run(
+    run_id: str,
+    user: Optional[AuthUser] = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    run, _, _ = await authorize_run(db, run_id, user, write=False)
     payload = json.loads(run.report_json or "{}")
     if run.status != "completed":
         return {"run_id": run.id, "status": run.status, **payload}
@@ -1493,11 +2033,12 @@ async def get_research_run(run_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @api_router.get("/research/runs/{run_id}/spans")
-async def get_research_run_spans(run_id: str, db: AsyncSession = Depends(get_db)):
-    run_res = await db.execute(select(ResearchRunEntity).where(ResearchRunEntity.id == run_id))
-    run = run_res.scalar_one_or_none()
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+async def get_research_run_spans(
+    run_id: str,
+    user: Optional[AuthUser] = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    run, _, _ = await authorize_run(db, run_id, user, write=False)
 
     stmt = (
         select(RunSpanEntity)
@@ -1513,18 +2054,24 @@ async def get_research_run_spans(run_id: str, db: AsyncSession = Depends(get_db)
     }
 
 @api_router.get("/health")
-async def health_check():
+async def health_check(user: Optional[AuthUser] = Depends(get_optional_user)):
     is_local_llm = settings.app_mode == "offline" or (
         settings.app_mode == "openai_compatible"
         and is_local_endpoint_url(settings.openai_compat_base_url)
     )
+    show_internals = settings.auth_mode == "local" or (user is not None and user.is_admin)
     return {
         "status": "healthy",
         "app_name": settings.app_name,
         "app_mode": settings.app_mode,
+        "auth_mode": settings.auth_mode,
         "llm_model": settings.active_llm_model,
         "is_local_llm": is_local_llm,
-        "circuit_breakers": circuit_registry.snapshot(settings.llm_circuit_cooldown_seconds),
+        "circuit_breakers": (
+            circuit_registry.snapshot(settings.llm_circuit_cooldown_seconds)
+            if show_internals
+            else {}
+        ),
     }
 
 class SettingsUpdateRequest(BaseModel):
@@ -1544,7 +2091,7 @@ class SettingsUpdateRequest(BaseModel):
 from app.services.secrets import SecretStore
 
 @api_router.get("/settings")
-async def get_settings():
+async def get_settings(admin: AuthUser = Depends(require_admin)):
     return {
         "app_mode": settings.app_mode,
         "has_gemini_key": bool(settings.gemini_api_key and settings.gemini_api_key.strip()),
@@ -1634,7 +2181,10 @@ def update_env_file(env_path: Path, updates: dict):
                 pass
 
 @api_router.post("/settings")
-async def update_settings(req: SettingsUpdateRequest):
+async def update_settings(
+    req: SettingsUpdateRequest,
+    admin: AuthUser = Depends(require_admin),
+):
     # Validate ALL fields into locals before mutating global settings (atomic update)
     new_mode: Optional[str] = None
     new_gemini: Optional[str] = None
@@ -1735,79 +2285,80 @@ async def update_settings(req: SettingsUpdateRequest):
             )
         new_compat_embed_model = cleaned_compat_embed
 
-    # Apply validated updates
-    origin_changed = (
-        new_compat_base_url is not None
-        and normalize_url_origin(new_compat_base_url)
-        != normalize_url_origin(settings.openai_compat_base_url)
-    )
-    clear_compat_due_to_origin_change = origin_changed and new_compat_api_key is None
-    if new_mode is not None:
-        settings.app_mode = new_mode
-    if req.clear_gemini_key:
-        settings.gemini_api_key = ""
-        reset_cache = True
-    elif new_gemini is not None:
-        settings.gemini_api_key = new_gemini
-    if req.clear_tavily_key:
-        settings.tavily_api_key = ""
-    elif new_tavily is not None:
-        settings.tavily_api_key = new_tavily
-    if new_local_model is not None:
-        settings.local_llm_model = new_local_model
-    if new_online_model is not None:
-        settings.online_llm_model = new_online_model
-    if new_compat_base_url is not None:
-        settings.openai_compat_base_url = new_compat_base_url
-    if req.clear_openai_compat_key or clear_compat_due_to_origin_change:
-        settings.openai_compat_api_key = ""
-        reset_cache = True
-    elif new_compat_api_key is not None:
-        settings.openai_compat_api_key = new_compat_api_key
-    if new_compat_model is not None:
-        settings.openai_compat_model = new_compat_model
-    if new_compat_embed_model is not None:
-        settings.openai_compat_embedding_model = new_compat_embed_model
+    # Apply validated updates under async lock to avoid interleaving settings/keyring/env writes
+    async with _settings_lock:
+        origin_changed = (
+            new_compat_base_url is not None
+            and normalize_url_origin(new_compat_base_url)
+            != normalize_url_origin(settings.openai_compat_base_url)
+        )
+        clear_compat_due_to_origin_change = origin_changed and new_compat_api_key is None
+        if new_mode is not None:
+            settings.app_mode = new_mode
+        if req.clear_gemini_key:
+            settings.gemini_api_key = ""
+            reset_cache = True
+        elif new_gemini is not None:
+            settings.gemini_api_key = new_gemini
+        if req.clear_tavily_key:
+            settings.tavily_api_key = ""
+        elif new_tavily is not None:
+            settings.tavily_api_key = new_tavily
+        if new_local_model is not None:
+            settings.local_llm_model = new_local_model
+        if new_online_model is not None:
+            settings.online_llm_model = new_online_model
+        if new_compat_base_url is not None:
+            settings.openai_compat_base_url = new_compat_base_url
+        if req.clear_openai_compat_key or clear_compat_due_to_origin_change:
+            settings.openai_compat_api_key = ""
+            reset_cache = True
+        elif new_compat_api_key is not None:
+            settings.openai_compat_api_key = new_compat_api_key
+        if new_compat_model is not None:
+            settings.openai_compat_model = new_compat_model
+        if new_compat_embed_model is not None:
+            settings.openai_compat_embedding_model = new_compat_embed_model
 
-    if reset_cache:
-        LLMClient.reset_model_cache()
-    
-    # Persist secrets to OS keyring when enabled/available and scrub plaintext from .env.
-    # Otherwise fall back gracefully to .env (e.g. headless Docker/CI).
-    env_secret_values = {}
-    for env_key, attr_value, clear_flag in (
-        ("GEMINI_API_KEY", settings.gemini_api_key, req.clear_gemini_key),
-        ("TAVILY_API_KEY", settings.tavily_api_key, req.clear_tavily_key),
-        (
-            "OPENAI_COMPAT_API_KEY",
-            settings.openai_compat_api_key,
-            req.clear_openai_compat_key or clear_compat_due_to_origin_change,
-        ),
-    ):
-        if clear_flag or not attr_value:
-            SecretStore.delete_secret(env_key, use_os_keyring=settings.use_os_keyring)
-            env_secret_values[env_key] = ""
-        else:
-            stored_in_keyring = SecretStore.set_secret(
-                env_key, attr_value, use_os_keyring=settings.use_os_keyring
-            )
-            env_secret_values[env_key] = "" if stored_in_keyring else attr_value
+        if reset_cache:
+            LLMClient.reset_model_cache()
 
-    # Persist in-place safely without CRLF injection
-    env_path = settings.env_file_path
-    update_env_file(env_path, {
-        "APP_MODE": settings.app_mode,
-        "GEMINI_API_KEY": env_secret_values["GEMINI_API_KEY"],
-        "TAVILY_API_KEY": env_secret_values["TAVILY_API_KEY"],
-        "ONLINE_LLM_MODEL": settings.online_llm_model,
-        "OLLAMA_BASE_URL": settings.ollama_base_url,
-        "LOCAL_LLM_MODEL": settings.local_llm_model,
-        "LOCAL_EMBEDDING_MODEL": settings.local_embedding_model,
-        "OPENAI_COMPAT_BASE_URL": settings.openai_compat_base_url,
-        "OPENAI_COMPAT_API_KEY": env_secret_values["OPENAI_COMPAT_API_KEY"],
-        "OPENAI_COMPAT_MODEL": settings.openai_compat_model,
-        "OPENAI_COMPAT_EMBEDDING_MODEL": settings.openai_compat_embedding_model,
-    })
+        # Persist secrets to OS keyring when enabled/available and scrub plaintext from .env.
+        # Otherwise fall back gracefully to .env (e.g. headless Docker/CI).
+        env_secret_values = {}
+        for env_key, attr_value, clear_flag in (
+            ("GEMINI_API_KEY", settings.gemini_api_key, req.clear_gemini_key),
+            ("TAVILY_API_KEY", settings.tavily_api_key, req.clear_tavily_key),
+            (
+                "OPENAI_COMPAT_API_KEY",
+                settings.openai_compat_api_key,
+                req.clear_openai_compat_key or clear_compat_due_to_origin_change,
+            ),
+        ):
+            if clear_flag or not attr_value:
+                SecretStore.delete_secret(env_key, use_os_keyring=settings.use_os_keyring)
+                env_secret_values[env_key] = ""
+            else:
+                stored_in_keyring = SecretStore.set_secret(
+                    env_key, attr_value, use_os_keyring=settings.use_os_keyring
+                )
+                env_secret_values[env_key] = "" if stored_in_keyring else attr_value
+
+        # Persist in-place safely without CRLF injection
+        env_path = settings.env_file_path
+        update_env_file(env_path, {
+            "APP_MODE": settings.app_mode,
+            "GEMINI_API_KEY": env_secret_values["GEMINI_API_KEY"],
+            "TAVILY_API_KEY": env_secret_values["TAVILY_API_KEY"],
+            "ONLINE_LLM_MODEL": settings.online_llm_model,
+            "OLLAMA_BASE_URL": settings.ollama_base_url,
+            "LOCAL_LLM_MODEL": settings.local_llm_model,
+            "LOCAL_EMBEDDING_MODEL": settings.local_embedding_model,
+            "OPENAI_COMPAT_BASE_URL": settings.openai_compat_base_url,
+            "OPENAI_COMPAT_API_KEY": env_secret_values["OPENAI_COMPAT_API_KEY"],
+            "OPENAI_COMPAT_MODEL": settings.openai_compat_model,
+            "OPENAI_COMPAT_EMBEDDING_MODEL": settings.openai_compat_embedding_model,
+        })
 
     return {
         "status": "success",
@@ -1826,7 +2377,10 @@ class VerifyOpenAICompatRequest(BaseModel):
 
 
 @api_router.post("/settings/verify-openai-compat")
-async def verify_openai_compat_endpoint(req: VerifyOpenAICompatRequest):
+async def verify_openai_compat_endpoint(
+    req: VerifyOpenAICompatRequest,
+    admin: AuthUser = Depends(require_admin),
+):
     raw_url = (req.base_url if req.base_url is not None and req.base_url.strip() else settings.openai_compat_base_url).strip()
     if not raw_url:
         return {"valid": False, "error": "Please enter an OpenAI-compatible Base URL (e.g. http://localhost:1234/v1)."}
@@ -1924,7 +2478,10 @@ class VerifyKeyRequest(BaseModel):
 
 
 @api_router.post("/settings/verify-gemini")
-async def verify_gemini_key(req: VerifyKeyRequest):
+async def verify_gemini_key(
+    req: VerifyKeyRequest,
+    admin: AuthUser = Depends(require_admin),
+):
     provided_key = (req.key or "").strip()
     using_saved_key = not provided_key or "..." in provided_key or "***" in provided_key
     key_to_test = settings.gemini_api_key if using_saved_key else provided_key
@@ -1987,7 +2544,8 @@ class ResetDataRequest(BaseModel):
 @api_router.post("/reset-data")
 async def reset_all_data(
     req: ResetDataRequest,
-    db: AsyncSession = Depends(get_db)
+    admin: AuthUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
 ):
     """Wipes all documents, chunks, runs, collections and recreates a clean workspace."""
     if req.confirm_phrase != "CONFIRM_PERMANENT_RESET":
@@ -1996,13 +2554,25 @@ async def reset_all_data(
             detail="Confirmation phrase mismatch. Please provide 'CONFIRM_PERMANENT_RESET' to perform a data wipe."
         )
     try:
-        # Cancel any in-flight research tasks before wiping database tables
+        # Cancel and await any in-flight research tasks before wiping database tables
+        tasks_to_await: List[asyncio.Task] = []
         for rid, task in list(_active_run_tasks.items()):
             if not task.done():
                 task.cancel()
+                tasks_to_await.append(task)
+        if tasks_to_await:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks_to_await, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                pass
         _active_run_tasks.clear()
+        _active_run_owners.clear()
+        _active_run_collections.clear()
 
-        # Delete from all tables in proper order
+        # Delete from all tables in proper order (remove guest users/sessions; preserve admins/users)
         await db.execute(delete(ChunkEntity))
         await db.execute(delete(DocumentEntity))
         await db.execute(delete(MemoryEdgeEntity))
@@ -2012,6 +2582,7 @@ async def reset_all_data(
         await db.execute(delete(ResearchRunEntity))
         await db.execute(delete(CollectionEntity))
         await db.execute(delete(WorkspaceEntity))
+        await db.execute(delete(UserEntity).where(UserEntity.is_guest.is_(True)))
         await db.commit()
 
         # Clean uploads folder
@@ -2024,12 +2595,14 @@ async def reset_all_data(
                     except Exception:
                         pass
 
-        # Recreate clean default workspace & collection
+        # Recreate clean default workspace & collection (preserves users & user_sessions)
         ws_id = str(uuid.uuid4())
         workspace = WorkspaceEntity(
             id=ws_id,
             name="Default Research Workspace",
-            description="Clean research environment"
+            description="Clean research environment",
+            owner_id=None if settings.auth_mode == "local" else admin.id,
+            is_demo_public=False,
         )
         db.add(workspace)
 
@@ -2058,7 +2631,7 @@ class OllamaPullRequest(BaseModel):
     model_name: str = Field(..., min_length=1, max_length=128)
 
 @api_router.get("/ollama/status")
-async def get_ollama_status():
+async def get_ollama_status(admin: AuthUser = Depends(require_admin)):
     """Checks whether the local Ollama service is reachable and lists installed models."""
     base_url = settings.ollama_base_url.rstrip("/")
     configured_model = settings.local_llm_model.strip()
@@ -2100,7 +2673,7 @@ async def get_ollama_status():
 
 
 @api_router.get("/provider/status")
-async def get_provider_status():
+async def get_provider_status(admin: AuthUser = Depends(require_admin)):
     """Returns live readiness status for the active Online (Gemini) or Offline (Ollama) provider."""
     if settings.app_mode == "offline":
         ollama_status = await get_ollama_status()
@@ -2268,7 +2841,10 @@ async def get_provider_status():
         }
 
 @api_router.post("/ollama/pull")
-async def pull_ollama_model(req: OllamaPullRequest):
+async def pull_ollama_model(
+    req: OllamaPullRequest,
+    admin: AuthUser = Depends(require_admin),
+):
     """Triggers downloading / pulling a local model into Ollama."""
     model_name = req.model_name.strip()
     if not re.fullmatch(r"[a-zA-Z0-9_.:\-/]+", model_name):

@@ -32,7 +32,7 @@ def test_fresh_db_upgrades_to_head(tmp_path: Path):
     db_path = tmp_path / "fresh.db"
     run_migrations(_async_url(db_path))
 
-    assert _current_revision(db_path) == "0006_add_memory_edges"
+    assert _current_revision(db_path) == "0007_add_auth_rbac_and_workspace_isolation"
 
     eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
     try:
@@ -41,6 +41,8 @@ def test_fresh_db_upgrades_to_head(tmp_path: Path):
             tables = set(insp.get_table_names())
             assert {
                 "alembic_version",
+                "users",
+                "user_sessions",
                 "workspaces",
                 "collections",
                 "documents",
@@ -51,6 +53,8 @@ def test_fresh_db_upgrades_to_head(tmp_path: Path):
                 "query_cache",
                 "memory_edges",
             }.issubset(tables)
+            ws_cols = {c["name"] for c in insp.get_columns("workspaces")}
+            assert {"owner_id", "is_demo_public"}.issubset(ws_cols)
             col_cols = {c["name"] for c in insp.get_columns("collections")}
             assert "version" in col_cols
             chunk_cols = {c["name"] for c in insp.get_columns("chunks")}
@@ -107,7 +111,7 @@ def test_legacy_v1_db_auto_stamps_and_upgrades_preserving_data(tmp_path: Path):
         eng.dispose()
 
     run_migrations(_async_url(db_path))
-    assert _current_revision(db_path) == "0006_add_memory_edges"
+    assert _current_revision(db_path) == "0007_add_auth_rbac_and_workspace_isolation"
 
     eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
     try:
@@ -116,6 +120,8 @@ def test_legacy_v1_db_auto_stamps_and_upgrades_preserving_data(tmp_path: Path):
             assert "collection_memories" in inspect(conn).get_table_names()
             assert "query_cache" in inspect(conn).get_table_names()
             assert "memory_edges" in inspect(conn).get_table_names()
+            assert "users" in inspect(conn).get_table_names()
+            assert "user_sessions" in inspect(conn).get_table_names()
             col_cols = {c["name"] for c in inspect(conn).get_columns("collections")}
             assert "version" in col_cols
             chunk_cols = {c["name"] for c in inspect(conn).get_columns("chunks")}
@@ -163,7 +169,7 @@ def test_legacy_post_rank3_db_auto_stamps_preserving_spans(tmp_path: Path):
         eng.dispose()
 
     run_migrations(_async_url(db_path))
-    assert _current_revision(db_path) == "0006_add_memory_edges"
+    assert _current_revision(db_path) == "0007_add_auth_rbac_and_workspace_isolation"
 
     eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
     try:
@@ -181,7 +187,21 @@ def test_downgrade_and_reupgrade_roundtrip(tmp_path: Path):
     cfg = build_alembic_config(_async_url(db_path))
 
     command.upgrade(cfg, "head")
+    assert _current_revision(db_path) == "0007_add_auth_rbac_and_workspace_isolation"
+
+    command.downgrade(cfg, "0006_add_memory_edges")
     assert _current_revision(db_path) == "0006_add_memory_edges"
+    eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
+    try:
+        with eng.connect() as conn:
+            tables = set(inspect(conn).get_table_names())
+            assert "users" not in tables
+            assert "user_sessions" not in tables
+            ws_cols = {c["name"] for c in inspect(conn).get_columns("workspaces")}
+            assert "owner_id" not in ws_cols
+            assert "is_demo_public" not in ws_cols
+    finally:
+        eng.dispose()
 
     command.downgrade(cfg, "0005_add_collection_version_and_query_cache")
     assert _current_revision(db_path) == "0005_add_collection_version_and_query_cache"
@@ -246,7 +266,7 @@ def test_downgrade_and_reupgrade_roundtrip(tmp_path: Path):
         eng.dispose()
 
     command.upgrade(cfg, "head")
-    assert _current_revision(db_path) == "0006_add_memory_edges"
+    assert _current_revision(db_path) == "0007_add_auth_rbac_and_workspace_isolation"
 
 
 def test_no_schema_drift_between_models_and_migrations(tmp_path: Path):
