@@ -30,7 +30,7 @@ jobs:
           pip install pytest pytest-asyncio pip-audit
 
       - name: Run pytest suite
-        run: pytest -v
+        run: python -m pytest -v
 
       - name: Run deterministic retrieval eval smoke check
         run: python -m evals.run_eval --mode retrieval --top-k 5 --fallback-embeddings
