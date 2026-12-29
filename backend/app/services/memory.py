@@ -8,8 +8,9 @@ from typing import Any, Dict, List, Set
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.entities import CollectionMemoryEntity
+from app.models.entities import CollectionMemoryEntity, MemoryEdgeEntity
 from app.models.schemas import FinalReport
+from app.services.graph_memory import GraphMemoryService
 
 MIN_MEMORY_CONFIDENCE = 0.75
 MAX_MEMORIES_PER_COLLECTION = 200
@@ -123,10 +124,14 @@ class MemoryService:
                 existing.updated_at = now
                 if claim.verification_notes:
                     existing.verification_notes = claim.verification_notes
+                mem_id = existing.id
+                edge_docs = merged_docs
+                edge_conf = float(existing.confidence or 0.0)
             else:
+                mem_id = f"mem_{uuid.uuid4().hex[:12]}"
                 session.add(
                     CollectionMemoryEntity(
-                        id=f"mem_{uuid.uuid4().hex[:12]}",
+                        id=mem_id,
                         collection_id=collection_id,
                         source_run_id=report.run_id,
                         fact_text=fact_text,
@@ -141,6 +146,12 @@ class MemoryService:
                         updated_at=now,
                     )
                 )
+                edge_docs = internal_doc_ids
+                edge_conf = float(claim.confidence or 0.0)
+            await session.flush()
+            await GraphMemoryService.store_edges_for_memory(
+                session, collection_id, mem_id, edge_docs, fact_text, edge_conf
+            )
             saved_count += 1
 
         if saved_count > 0:
@@ -230,7 +241,8 @@ class MemoryService:
         collection_id: str,
         document_id: str,
     ) -> int:
-        """Deletes every memory entry referencing `document_id` inside `collection_id`."""
+        """Deletes every memory entry and graph edge referencing `document_id` inside `collection_id`."""
+        await GraphMemoryService.invalidate_for_document(session, collection_id, document_id)
         rows = (
             await session.execute(
                 select(CollectionMemoryEntity).where(
@@ -242,6 +254,9 @@ class MemoryService:
         for row in rows:
             doc_ids = _safe_json_list(row.source_document_ids_json)
             if document_id in doc_ids:
+                await session.execute(
+                    delete(MemoryEdgeEntity).where(MemoryEdgeEntity.memory_id == row.id)
+                )
                 await session.delete(row)
                 removed += 1
         return removed
@@ -262,6 +277,9 @@ class MemoryService:
         row = res.scalar_one_or_none()
         if row is None:
             return False
+        await session.execute(
+            delete(MemoryEdgeEntity).where(MemoryEdgeEntity.memory_id == memory_id)
+        )
         await session.delete(row)
         return True
 
@@ -271,6 +289,7 @@ class MemoryService:
         session: AsyncSession,
         collection_id: str,
     ) -> int:
+        await GraphMemoryService.clear_collection_graph(session, collection_id)
         res = await session.execute(
             delete(CollectionMemoryEntity).where(
                 CollectionMemoryEntity.collection_id == collection_id

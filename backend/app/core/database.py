@@ -4,7 +4,7 @@ from typing import Optional
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect, pool
+from sqlalchemy import create_engine, event, inspect, pool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings
@@ -15,6 +15,14 @@ ALEMBIC_INI_PATH = BACKEND_DIR / "alembic.ini"
 ALEMBIC_DIR = BACKEND_DIR / "alembic"
 
 engine = create_async_engine(settings.database_url, echo=False)
+if settings.database_url.startswith("sqlite"):
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_foreign_keys(dbapi_connection, connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
 AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
@@ -53,11 +61,20 @@ def run_migrations(database_url: Optional[str] = None) -> None:
                 if "chunks" in existing_tables
                 else set()
             )
+            col_cols = (
+                {c["name"] for c in insp.get_columns("collections")}
+                if "collections" in existing_tables
+                else set()
+            )
     finally:
         inspect_engine.dispose()
 
     if "alembic_version" not in existing_tables and "workspaces" in existing_tables:
-        if "collection_memories" in existing_tables and "embedding_blob" in chunk_cols:
+        if "memory_edges" in existing_tables and "query_cache" in existing_tables and "version" in col_cols:
+            command.stamp(cfg, "0006_add_memory_edges")
+        elif "query_cache" in existing_tables and "version" in col_cols:
+            command.stamp(cfg, "0005_add_collection_version_and_query_cache")
+        elif "collection_memories" in existing_tables and "embedding_blob" in chunk_cols:
             command.stamp(cfg, "0004_add_binary_chunk_embeddings")
         elif "collection_memories" in existing_tables:
             command.stamp(cfg, "0003_add_collection_memories")

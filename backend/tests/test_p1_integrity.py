@@ -81,7 +81,8 @@ async def test_embedding_deterministic_fallback_and_dim_mismatch_search():
         await session.commit()
 
         mock_embed = AsyncMock(return_value=[[0.1] * 384])
-        with patch.object(EmbeddingService, "get_embeddings_batch_async", mock_embed):
+        with patch.object(EmbeddingService, "get_embeddings_batch_async", mock_embed), \
+             patch.object(HybridSearchService, "_get_reranker", return_value=None):
             results = await HybridSearchService.search_multi_queries(
                 session, col_id, ["lithium battery cycles"], top_k=2
             )

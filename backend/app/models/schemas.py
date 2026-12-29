@@ -95,7 +95,7 @@ class RunMetrics(BaseModel):
     estimated_cost_usd: float = 0.0
     estimated_cost_saved_usd: float = 0.0
     model_used: str = "gemini-helium"
-    execution_mode: Literal["online", "offline"] = "online"
+    execution_mode: Literal["online", "offline", "openai_compatible"] = "online"
 
 class SourceSummary(BaseModel):
     source_id: str
@@ -136,6 +136,8 @@ class FinalReport(BaseModel):
     turn_index: int = Field(default=1, description="Conversation turn index in multi-turn thread")
     suggested_follow_ups: List[str] = Field(default_factory=list)
     spans: List[RunSpan] = Field(default_factory=list)
+    cached: bool = False
+    cache_collection_version: Optional[int] = None
 
 
 
@@ -149,6 +151,10 @@ class CreateCollectionRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     description: str = Field(default="", max_length=500)
 
+class ConversationTurn(BaseModel):
+    question: str = Field(default="", max_length=4000)
+    summary: str = Field(default="", max_length=2000)
+
 class ResearchRunRequest(BaseModel):
     collection_id: str = Field(..., min_length=1, max_length=64)
     question: str = Field(..., min_length=1, max_length=4000)
@@ -156,4 +162,5 @@ class ResearchRunRequest(BaseModel):
     enable_web_search: bool = False
     compare_with_single_agent: bool = False
     follow_up_previous_run_id: Optional[str] = Field(default=None, max_length=64)
-    conversation_history: Optional[List[Dict[str, str]]] = Field(default=None, max_length=10)
+    conversation_history: Optional[List[ConversationTurn]] = Field(default=None, max_length=10)
+    bypass_cache: bool = False

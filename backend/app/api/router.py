@@ -6,14 +6,16 @@ import asyncio
 import html as html_lib
 import httpx
 import os
+import shutil
 import tempfile
 import threading
 import time
-import xml.etree.ElementTree as ET
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
@@ -22,20 +24,36 @@ from sqlalchemy import select, delete, update, func
 
 
 from app.core.database import get_db, AsyncSessionLocal
-from app.core.config import settings
+from app.core.config import (
+    is_local_endpoint_url,
+    normalize_url_origin,
+    settings,
+    strip_url_userinfo,
+    validate_openai_compat_base_url,
+)
 from app.models.entities import (
     WorkspaceEntity, CollectionEntity, DocumentEntity, ChunkEntity,
-    ResearchRunEntity, RunSpanEntity, CollectionMemoryEntity
+    ResearchRunEntity, RunSpanEntity, CollectionMemoryEntity, MemoryEdgeEntity, QueryCacheEntity
 )
 from app.models.schemas import (
     CreateWorkspaceRequest, CreateCollectionRequest, ResearchRunRequest, FinalReport, RunSpan
 )
 from app.services.ingestion import DocumentIngestionService
+from app.services.document_preview import build_document_preview
+from app.services.batch_upload import (
+    BATCH_TERMINAL_EVENTS,
+    MAX_BATCH_FILES,
+    MAX_CONCURRENT_BATCHES,
+    batch_upload_manager,
+)
 from app.services.embeddings import EmbeddingService, pack_embedding_f32
+from app.services.graph_memory import GraphMemoryService
 from app.services.memory import MemoryService
+from app.services.query_cache import QueryCacheService
 from app.services.resilience import circuit_registry
+from app.services.secrets import SecretStore, redact_sensitive_text
 from app.services.tracing import export_spans_otlp
-from app.services.web_search import WebSearchService
+from app.services.web_search import PinnedOpenAICompatHTTPTransport, WebSearchService
 from app.crews.flow import ResearchFlowOrchestrator, LLMClient, LLMGenerationError
 from app.api.sse import sse_manager, TERMINAL_EVENTS
 
@@ -170,10 +188,147 @@ async def list_collections(
     res = await db.execute(stmt)
     collections = res.scalars().all()
     _set_pagination_headers(response, total, limit, offset, len(collections))
-    return [{"id": c.id, "workspace_id": c.workspace_id, "name": c.name, "description": c.description} for c in collections]
+    return [
+        {
+            "id": c.id,
+            "workspace_id": c.workspace_id,
+            "name": c.name,
+            "description": c.description,
+            "version": int(c.version or 1),
+        }
+        for c in collections
+    ]
 
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024  # 25 MB
+MAX_BATCH_TOTAL_BYTES = 100 * 1024 * 1024  # 100 MB per batch
+MAX_PARSE_TIMEOUT_SECONDS = 60.0
 ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".md", ".markdown", ".txt", ".docx"}
+
+def _sanitize_upload_filename(raw_filename: str, suffix: str) -> str:
+    base_name = Path(raw_filename).name
+    safe_filename = re.sub(r"[^\w\-.]", "_", base_name).strip("._")
+    if not safe_filename:
+        return f"document{suffix}"
+    if safe_filename.lower().endswith(suffix):
+        stem = safe_filename[: -len(suffix)]
+    else:
+        stem = safe_filename
+    stem = stem[:120].strip("._") or "document"
+    return f"{stem}{suffix}"
+
+
+async def _ingest_validated_file(
+    db: AsyncSession,
+    collection_id: str,
+    safe_filename: str,
+    canonical_mime: str,
+    content: bytes,
+    *,
+    bump_version: bool = True,
+    on_stage: Optional[Any] = None,
+) -> dict:
+    file_id = str(uuid.uuid4())
+    target_filename = f"{file_id}_{safe_filename}"
+    saved_path = (settings.uploads_dir / target_filename).resolve()
+    uploads_dir_resolved = settings.uploads_dir.resolve()
+    try:
+        saved_path.relative_to(uploads_dir_resolved)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid file path or path traversal detected.")
+
+    content_hash = DocumentIngestionService.compute_hash(content)
+    dup_stmt = select(DocumentEntity).where(
+        DocumentEntity.collection_id == collection_id,
+        DocumentEntity.content_hash == content_hash,
+    )
+    if (await db.execute(dup_stmt)).scalar_one_or_none():
+        raise HTTPException(
+            status_code=409,
+            detail="Document with identical content already exists in this collection",
+        )
+
+    saved_path.write_bytes(content)
+    try:
+        try:
+            chunks, word_count = await asyncio.wait_for(
+                asyncio.to_thread(
+                    DocumentIngestionService.parse_and_chunk, saved_path, safe_filename
+                ),
+                timeout=MAX_PARSE_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=400,
+                detail="Document parsing timed out.",
+            )
+        if on_stage is not None:
+            await on_stage("embedding", len(chunks))
+
+        chunk_texts = [c.text for c in chunks]
+        embeddings, active_emb_model, active_emb_dim = await EmbeddingService.get_embeddings_batch_with_meta_async(
+            chunk_texts, task_type="RETRIEVAL_DOCUMENT"
+        )
+
+        doc_entity = DocumentEntity(
+            id=file_id,
+            collection_id=collection_id,
+            filename=safe_filename,
+            content_hash=content_hash,
+            word_count=word_count,
+            chunk_count=len(chunks),
+            mime_type=canonical_mime,
+        )
+        db.add(doc_entity)
+
+        for i, c in enumerate(chunks):
+            chunk_emb = embeddings[i] if i < len(embeddings) else []
+            chunk_dim = len(chunk_emb) or active_emb_dim
+            meta = {
+                **c.metadata,
+                "embedding_model": active_emb_model,
+                "embedding_dim": chunk_dim,
+            }
+            db.add(
+                ChunkEntity(
+                    id=f"{file_id}_chk_{c.chunk_index:03d}",
+                    document_id=file_id,
+                    collection_id=collection_id,
+                    chunk_index=c.chunk_index,
+                    locator=c.locator,
+                    text=c.text,
+                    metadata_json=json.dumps(meta),
+                    embedding_blob=pack_embedding_f32(chunk_emb),
+                    embedding_model=active_emb_model,
+                    embedding_dim=chunk_dim,
+                )
+            )
+
+        if bump_version:
+            await QueryCacheService.bump_collection_version(db, collection_id)
+        await db.commit()
+    except (ValueError, zipfile.BadZipFile, ET.ParseError, DefusedXmlException) as parse_err:
+        await db.rollback()
+        try:
+            saved_path.unlink(missing_ok=True)
+        except Exception as cleanup_err:
+            logger.warning("Failed to remove orphan upload %s: %s", saved_path, cleanup_err)
+        logger.warning("Rejected invalid document upload %s: %s", safe_filename, parse_err)
+        raise HTTPException(status_code=400, detail="Invalid or unsupported document structure.")
+    except Exception:
+        await db.rollback()
+        try:
+            saved_path.unlink(missing_ok=True)
+        except Exception as cleanup_err:
+            logger.warning("Failed to remove orphan upload %s: %s", saved_path, cleanup_err)
+        raise
+
+    return {
+        "document_id": file_id,
+        "filename": safe_filename,
+        "word_count": word_count,
+        "chunk_count": len(chunks),
+    }
+
 
 @api_router.post("/collections/{collection_id}/upload")
 async def upload_document(
@@ -186,7 +341,6 @@ async def upload_document(
     if not col_res.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="Collection not found")
 
-    # 1. Validate file extension against allowed types
     raw_filename = file.filename or "document.txt"
     suffix = Path(raw_filename).suffix.lower()
     if suffix not in ALLOWED_UPLOAD_EXTENSIONS:
@@ -195,26 +349,8 @@ async def upload_document(
             detail=f"Unsupported file type '{suffix}'. Allowed formats: .pdf, .md, .markdown, .txt, .docx"
         )
 
-    # 2. Sanitize filename and prevent path traversal
-    base_name = Path(raw_filename).name
-    safe_filename = re.sub(r"[^\w\-.]", "_", base_name).strip("._")
-    if not safe_filename:
-        safe_filename = f"document{suffix}"
-    elif not safe_filename.lower().endswith(suffix):
-        safe_filename = f"{safe_filename}{suffix}"
+    safe_filename = _sanitize_upload_filename(raw_filename, suffix)
 
-    file_id = str(uuid.uuid4())
-    target_filename = f"{file_id}_{safe_filename}"
-    saved_path = (settings.uploads_dir / target_filename).resolve()
-
-    # Enforce strict directory containment inside uploads_dir
-    uploads_dir_resolved = settings.uploads_dir.resolve()
-    try:
-        saved_path.relative_to(uploads_dir_resolved)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid file path or path traversal detected.")
-
-    # 3. Stream content in 1MB chunks with strict 25MB size cap (prevent DoS)
     chunks_bytes = []
     total_bytes = 0
     chunk_size = 1024 * 1024  # 1 MB
@@ -235,83 +371,281 @@ async def upload_document(
 
     content = b"".join(chunks_bytes)
     canonical_mime = _validate_upload_content(suffix, content)
-    content_hash = DocumentIngestionService.compute_hash(content)
-
-    dup_stmt = select(DocumentEntity).where(
-        DocumentEntity.collection_id == collection_id,
-        DocumentEntity.content_hash == content_hash
+    return await _ingest_validated_file(
+        db, collection_id, safe_filename, canonical_mime, content, bump_version=True
     )
-    dup_res = await db.execute(dup_stmt)
-    if dup_res.scalar_one_or_none():
-        raise HTTPException(status_code=409, detail="Document with identical content already exists in this collection")
 
-    saved_path.write_bytes(content)
+
+@api_router.post("/collections/{collection_id}/upload-batch", status_code=202)
+async def upload_documents_batch(
+    collection_id: str,
+    files: List[UploadFile] = File(...),
+    db: AsyncSession = Depends(get_db),
+):
+    if (
+        await db.execute(select(CollectionEntity).where(CollectionEntity.id == collection_id))
+    ).scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Collection not found")
+
+    if not files or len(files) > MAX_BATCH_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch upload requires between 1 and {MAX_BATCH_FILES} files.",
+        )
+
+    if not batch_upload_manager.try_reserve_slot():
+        raise HTTPException(
+            status_code=429,
+            detail="Too many concurrent batch uploads active. Please wait for one to finish.",
+        )
+
+    stage_dir = Path(tempfile.mkdtemp(prefix="batch_stage_", dir=str(settings.uploads_dir.parent)))
+    prepared: List[dict] = []
+    filenames: List[str] = []
+    chunk_size = 1024 * 1024
+    batch_total_bytes = 0
+    batch_created = False
 
     try:
-        chunks, word_count = await asyncio.to_thread(
-            DocumentIngestionService.parse_and_chunk, saved_path, safe_filename
-        )
-
-        chunk_texts = [c.text for c in chunks]
-        embeddings, active_emb_model, active_emb_dim = await EmbeddingService.get_embeddings_batch_with_meta_async(
-            chunk_texts, task_type="RETRIEVAL_DOCUMENT"
-        )
-
-        doc_entity = DocumentEntity(
-            id=file_id,
-            collection_id=collection_id,
-            filename=safe_filename,
-            content_hash=content_hash,
-            word_count=word_count,
-            chunk_count=len(chunks),
-            mime_type=canonical_mime
-        )
-        db.add(doc_entity)
-
-        for i, c in enumerate(chunks):
-            chunk_emb = embeddings[i] if i < len(embeddings) else []
-            chunk_dim = len(chunk_emb) or active_emb_dim
-            meta = {
-                **c.metadata,
-                "embedding_model": active_emb_model,
-                "embedding_dim": chunk_dim,
-            }
-            chunk_entity = ChunkEntity(
-                id=f"{file_id}_chk_{c.chunk_index:03d}",
-                document_id=file_id,
-                collection_id=collection_id,
-                chunk_index=c.chunk_index,
-                locator=c.locator,
-                text=c.text,
-                metadata_json=json.dumps(meta),
-                embedding_blob=pack_embedding_f32(chunk_emb),
-                embedding_model=active_emb_model,
-                embedding_dim=chunk_dim,
+        for idx, up_file in enumerate(files):
+            raw_name = up_file.filename or f"document_{idx + 1}.txt"
+            suffix = Path(raw_name).suffix.lower()
+            safe_name = (
+                _sanitize_upload_filename(raw_name, suffix)
+                if suffix
+                else (re.sub(r"[^\w\-.]", "_", Path(raw_name).name)[:120].strip("._") or f"document_{idx + 1}")
             )
-            db.add(chunk_entity)
+            filenames.append(safe_name or f"document_{idx + 1}")
 
-        await db.commit()
-    except (ValueError, zipfile.BadZipFile, ET.ParseError) as parse_err:
-        await db.rollback()
+            if suffix not in ALLOWED_UPLOAD_EXTENSIONS:
+                prepared.append({
+                    "index": idx,
+                    "filename": filenames[-1],
+                    "error": f"Unsupported file type '{suffix}'.",
+                })
+                continue
+
+            if batch_total_bytes >= MAX_BATCH_TOTAL_BYTES:
+                prepared.append({
+                    "index": idx,
+                    "filename": filenames[-1],
+                    "error": "Batch exceeds maximum combined upload size (100 MB).",
+                })
+                continue
+
+            staged_path = stage_dir / f"{idx:03d}.bin"
+            total_bytes = 0
+            too_large = False
+            batch_too_large = False
+            head_bytes = bytearray()
+            with staged_path.open("wb") as out_f:
+                while True:
+                    chunk = await up_file.read(chunk_size)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_UPLOAD_SIZE:
+                        too_large = True
+                        break
+                    if batch_total_bytes + total_bytes > MAX_BATCH_TOTAL_BYTES:
+                        batch_too_large = True
+                        break
+                    if len(head_bytes) < 64:
+                        head_bytes.extend(chunk[: 64 - len(head_bytes)])
+                    out_f.write(chunk)
+
+            if too_large:
+                staged_path.unlink(missing_ok=True)
+                prepared.append({
+                    "index": idx,
+                    "filename": filenames[-1],
+                    "error": "File exceeds maximum allowed upload size (25 MB).",
+                })
+                continue
+            if batch_too_large:
+                staged_path.unlink(missing_ok=True)
+                prepared.append({
+                    "index": idx,
+                    "filename": filenames[-1],
+                    "error": "Batch exceeds maximum combined upload size (100 MB).",
+                })
+                continue
+            if total_bytes == 0:
+                staged_path.unlink(missing_ok=True)
+                prepared.append({
+                    "index": idx,
+                    "filename": filenames[-1],
+                    "error": "Uploaded file is empty.",
+                })
+                continue
+
+            content_for_check = staged_path.read_bytes() if suffix not in (".pdf", ".docx") else bytes(head_bytes)
+            try:
+                canonical_mime = _validate_upload_content(suffix, content_for_check)
+            except HTTPException as exc:
+                staged_path.unlink(missing_ok=True)
+                prepared.append({
+                    "index": idx,
+                    "filename": filenames[-1],
+                    "error": str(exc.detail),
+                })
+                continue
+
+            batch_total_bytes += total_bytes
+            prepared.append({
+                "index": idx,
+                "filename": filenames[-1],
+                "mime_type": canonical_mime,
+                "staged_path": staged_path,
+            })
+
+        job = batch_upload_manager.create_batch(collection_id, filenames, from_reservation=True)
+        batch_created = True
+        batch_id = job["batch_id"]
+    finally:
+        if not batch_created:
+            batch_upload_manager.release_slot()
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+    async def _run_batch():
+        succeeded = 0
+        new_version: Optional[int] = None
         try:
-            saved_path.unlink(missing_ok=True)
-        except Exception as cleanup_err:
-            logger.warning("Failed to remove orphan upload %s: %s", saved_path, cleanup_err)
-        logger.warning("Rejected invalid document upload %s: %s", safe_filename, parse_err)
-        raise HTTPException(status_code=400, detail="Invalid or unsupported document structure.")
-    except Exception:
-        await db.rollback()
+            async with AsyncSessionLocal() as session:
+                for item in prepared:
+                    idx = item["index"]
+                    fname = item["filename"]
+                    if "error" in item:
+                        entry = batch_upload_manager.mark_file(
+                            batch_id, idx, "failed", error=item["error"]
+                        )
+                        await batch_upload_manager.emit(batch_id, "file_failed", entry or {"index": idx, "filename": fname, "error": item["error"]})
+                        continue
+
+                    entry = batch_upload_manager.mark_file(batch_id, idx, "parsing")
+                    await batch_upload_manager.emit(batch_id, "file_started", entry or {"index": idx, "filename": fname, "status": "parsing"})
+
+                    async def _on_stage(stage_name: str, chunk_count: int):
+                        if stage_name == "embedding":
+                            st_entry = batch_upload_manager.mark_file(
+                                batch_id, idx, "embedding", chunk_count=chunk_count
+                            )
+                            await batch_upload_manager.emit(
+                                batch_id, "file_embedding", st_entry or {"index": idx, "filename": fname, "status": "embedding", "chunk_count": chunk_count}
+                            )
+
+                    staged_path: Path = item["staged_path"]
+                    try:
+                        file_bytes = staged_path.read_bytes()
+                        result = await _ingest_validated_file(
+                            session,
+                            collection_id,
+                            fname,
+                            item["mime_type"],
+                            file_bytes,
+                            bump_version=False,
+                            on_stage=_on_stage,
+                        )
+                        del file_bytes
+                        succeeded += 1
+                        done_entry = batch_upload_manager.mark_file(
+                            batch_id,
+                            idx,
+                            "completed",
+                            document_id=result["document_id"],
+                            chunk_count=result["chunk_count"],
+                            word_count=result["word_count"],
+                        )
+                        await batch_upload_manager.emit(batch_id, "file_completed", done_entry or {"index": idx, "filename": fname, **result})
+                    except HTTPException as http_exc:
+                        if http_exc.status_code == 409:
+                            dup_entry = batch_upload_manager.mark_file(
+                                batch_id, idx, "duplicate", error=str(http_exc.detail)
+                            )
+                            await batch_upload_manager.emit(batch_id, "file_duplicate", dup_entry or {"index": idx, "filename": fname, "error": str(http_exc.detail)})
+                        else:
+                            fail_entry = batch_upload_manager.mark_file(
+                                batch_id, idx, "failed", error=str(http_exc.detail)
+                            )
+                            await batch_upload_manager.emit(batch_id, "file_failed", fail_entry or {"index": idx, "filename": fname, "error": str(http_exc.detail)})
+                    except Exception as exc:
+                        logger.warning("Batch upload error on %s: %s", fname, type(exc).__name__)
+                        fail_entry = batch_upload_manager.mark_file(
+                            batch_id, idx, "failed", error="Unexpected error while indexing file."
+                        )
+                        await batch_upload_manager.emit(batch_id, "file_failed", fail_entry or {"index": idx, "filename": fname, "error": "Unexpected error while indexing file."})
+                    finally:
+                        try:
+                            staged_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+                if succeeded > 0:
+                    new_version = await QueryCacheService.bump_collection_version(session, collection_id)
+                    await session.commit()
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            final_snapshot = batch_upload_manager.get_batch(batch_id) or {"batch_id": batch_id}
+            if new_version is not None:
+                final_snapshot["collection_version"] = new_version
+            await batch_upload_manager.emit(batch_id, "batch_completed", final_snapshot)
+
+    asyncio.create_task(_run_batch())
+    return batch_upload_manager.get_batch(batch_id)
+
+
+@api_router.get("/uploads/batches/{batch_id}")
+async def get_batch_upload_status(batch_id: str):
+    job = batch_upload_manager.get_batch(batch_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Batch upload job not found")
+    return job
+
+
+@api_router.get("/uploads/batches/{batch_id}/stream")
+async def stream_batch_upload(batch_id: str):
+    job = batch_upload_manager.get_batch(batch_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Batch upload job not found")
+
+    q = batch_upload_manager.get_stream(batch_id)
+    if q is None or (job.get("status") == "completed" and q.empty()):
+        async def immediate_done():
+            payload = json.dumps({"event": "batch_completed", "data": job})
+            yield f"data: {payload}\n\n"
+        return StreamingResponse(
+            immediate_done(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def event_generator():
         try:
-            saved_path.unlink(missing_ok=True)
-        except Exception as cleanup_err:
-            logger.warning("Failed to remove orphan upload %s: %s", saved_path, cleanup_err)
-        raise
-    return {
-        "document_id": file_id,
-        "filename": safe_filename,
-        "word_count": word_count,
-        "chunk_count": len(chunks)
-    }
+            while True:
+                try:
+                    event_type, sse_chunk = await asyncio.wait_for(q.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                yield sse_chunk
+                if event_type in BATCH_TERMINAL_EVENTS:
+                    break
+        finally:
+            batch_upload_manager.close_stream(batch_id)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 class IngestUrlRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=2048)
@@ -414,6 +748,7 @@ async def ingest_url_document(
             )
         )
 
+    await QueryCacheService.bump_collection_version(db, collection_id)
     await db.commit()
     return {
         "document_id": doc_id,
@@ -579,6 +914,8 @@ async def reindex_collection(collection_id: str, db: AsyncSession = Depends(get_
         chunk.embedding_model = actual_model
         chunk.embedding_dim = dim
 
+    if chunks:
+        await QueryCacheService.bump_collection_version(db, collection_id)
     await db.commit()
     duration_ms = int((time.perf_counter() - t0) * 1000)
     return {
@@ -591,6 +928,38 @@ async def reindex_collection(collection_id: str, db: AsyncSession = Depends(get_
     }
 
 
+@api_router.get("/documents/{document_id}/preview")
+async def get_document_preview(
+    document_id: str,
+    locator: Optional[str] = Query(default=None, max_length=300),
+    section_offset: int = Query(0, ge=0),
+    section_limit: int = Query(100, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+):
+    doc = (
+        await db.execute(select(DocumentEntity).where(DocumentEntity.id == document_id))
+    ).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    chunks = (
+        await db.execute(
+            select(ChunkEntity)
+            .where(ChunkEntity.document_id == document_id)
+            .order_by(ChunkEntity.chunk_index.asc())
+        )
+    ).scalars().all()
+
+    return await asyncio.to_thread(
+        build_document_preview,
+        doc,
+        list(chunks),
+        locator=locator,
+        section_offset=section_offset,
+        section_limit=section_limit,
+    )
+
+
 @api_router.delete("/documents/{document_id}")
 async def delete_document(document_id: str, db: AsyncSession = Depends(get_db)):
     stmt = select(DocumentEntity).where(DocumentEntity.id == document_id)
@@ -599,27 +968,92 @@ async def delete_document(document_id: str, db: AsyncSession = Depends(get_db)):
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    # Remove physical file from uploads directory (skip URL-ingested HTML records)
-    if doc.mime_type != "text/html":
-        try:
-            uploads_root = settings.uploads_dir.resolve()
-            saved_path = (uploads_root / f"{doc.id}_{doc.filename}").resolve()
-            saved_path.relative_to(uploads_root)
-            if saved_path.exists():
-                saved_path.unlink()
-        except Exception as e:
-            logger.warning(f"Failed to remove uploaded file {doc.id}_{doc.filename}: {e}")
+    doc_filename = doc.filename
+    doc_mime = doc.mime_type
 
     invalidated_memories = await MemoryService.invalidate_for_document(
         db, doc.collection_id, document_id
     )
     await db.delete(doc)
+    await QueryCacheService.bump_collection_version(db, doc.collection_id)
     await db.commit()
+
+    # Remove physical file from uploads directory AFTER DB commit succeeds
+    if doc_mime != "text/html":
+        try:
+            uploads_root = settings.uploads_dir.resolve()
+            saved_path = (uploads_root / f"{document_id}_{doc_filename}").resolve()
+            saved_path.relative_to(uploads_root)
+            if saved_path.exists():
+                saved_path.unlink()
+        except Exception as e:
+            logger.warning(f"Failed to remove uploaded file {document_id}_{doc_filename}: {e}")
+
     return {
         "status": "success",
         "deleted_document_id": document_id,
         "invalidated_memories": invalidated_memories,
     }
+
+
+@api_router.get("/collections/{collection_id}/cache/stats")
+async def get_collection_cache_stats(
+    collection_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    col_res = await db.execute(
+        select(CollectionEntity).where(CollectionEntity.id == collection_id)
+    )
+    if not col_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Collection not found")
+    return await QueryCacheService.get_stats(db, collection_id)
+
+
+@api_router.delete("/collections/{collection_id}/cache")
+async def clear_collection_cache(
+    collection_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    col_res = await db.execute(
+        select(CollectionEntity).where(CollectionEntity.id == collection_id)
+    )
+    if not col_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Collection not found")
+    deleted_count = await QueryCacheService.clear(db, collection_id)
+    await db.commit()
+    return {"status": "success", "deleted_entries": deleted_count}
+
+
+@api_router.get("/collections/{collection_id}/graph")
+async def get_collection_graph(
+    collection_id: str,
+    q: Optional[str] = Query(default=None, max_length=500),
+    limit: int = Query(200, ge=1, le=600),
+    db: AsyncSession = Depends(get_db),
+):
+    col_res = await db.execute(
+        select(CollectionEntity).where(CollectionEntity.id == collection_id)
+    )
+    if not col_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Collection not found")
+    return await GraphMemoryService.get_collection_graph(
+        db, collection_id, query=q, limit=limit
+    )
+
+
+@api_router.delete("/collections/{collection_id}/graph")
+async def clear_collection_graph(
+    collection_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    col_res = await db.execute(
+        select(CollectionEntity).where(CollectionEntity.id == collection_id)
+    )
+    if not col_res.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Collection not found")
+    deleted_edges = await GraphMemoryService.clear_collection_graph(db, collection_id)
+    await db.commit()
+    return {"status": "success", "deleted_edges": deleted_edges}
 
 
 @api_router.get("/collections/{collection_id}/memories")
@@ -743,8 +1177,79 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
     # Validate collection existence synchronously before launching background work
     col_stmt = select(CollectionEntity).where(CollectionEntity.id == req.collection_id)
     col_res = await db.execute(col_stmt)
-    if not col_res.scalar_one_or_none():
+    collection = col_res.scalar_one_or_none()
+    if not collection:
         raise HTTPException(status_code=404, detail="Collection not found")
+
+    collection_version = int(collection.version or 1)
+    active_mode = settings.app_mode
+    active_model = settings.active_llm_model
+    cacheable = QueryCacheService.is_cacheable_request(req)
+    cache_key = (
+        QueryCacheService.compute_cache_key(
+            collection_id=req.collection_id,
+            collection_version=collection_version,
+            question=req.question,
+            mode=req.mode,
+            execution_mode=active_mode,
+            model=active_model,
+            compare_with_single_agent=req.compare_with_single_agent,
+        )
+        if cacheable
+        else None
+    )
+
+    run_id = f"run_{uuid.uuid4().hex[:16]}"
+    if cacheable and cache_key:
+        t_lookup = time.perf_counter()
+        cached_report = await QueryCacheService.lookup(
+            db, req.collection_id, collection_version, cache_key
+        )
+        if cached_report is not None:
+            elapsed_ms = max(1, int((time.perf_counter() - t_lookup) * 1000))
+            hit_metrics = cached_report.metrics.model_copy(
+                update={
+                    "duration_ms": elapsed_ms,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "estimated_cost_usd": 0.0,
+                }
+            )
+            hit_report = cached_report.model_copy(
+                update={
+                    "run_id": run_id,
+                    "metrics": hit_metrics,
+                    "cached": True,
+                    "cache_collection_version": collection_version,
+                }
+            )
+            db.add(
+                ResearchRunEntity(
+                    id=run_id,
+                    collection_id=req.collection_id,
+                    question=req.question,
+                    status="completed",
+                    report_json=hit_report.model_dump_json(),
+                    metrics_json=hit_report.metrics.model_dump_json(),
+                )
+            )
+            await db.commit()
+            sse_manager.create_stream(run_id, active_run_ids=set(_active_run_tasks.keys()))
+            await sse_manager.emit(
+                run_id,
+                "cache_hit",
+                {
+                    "collection_version": collection_version,
+                    "cache_key": cache_key[:12],
+                    "duration_ms": elapsed_ms,
+                },
+            )
+            await sse_manager.emit(
+                run_id,
+                "run_completed",
+                {"report": hit_report.model_dump(), "cached": True},
+            )
+            return {"run_id": run_id, "status": "completed", "cached": True}
 
     # Prune completed tasks and enforce concurrency limit
     finished_ids = [rid for rid, t in _active_run_tasks.items() if t.done()]
@@ -756,7 +1261,6 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
             detail="Too many concurrent research runs active. Please wait for a run to finish.",
         )
 
-    run_id = f"run_{uuid.uuid4().hex[:16]}"
     stream_q = sse_manager.create_stream(run_id, active_run_ids=set(_active_run_tasks.keys()))
 
     async def background_task():
@@ -795,6 +1299,7 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                     metrics_json=report.metrics.model_dump_json(),
                 )
                 session.add(run_entity)
+                await session.flush()
                 if report.spans:
                     session.add_all(_spans_to_entities(run_id, report.spans))
                 try:
@@ -807,6 +1312,24 @@ async def start_research_run(req: ResearchRunRequest, db: AsyncSession = Depends
                         run_id,
                         mem_err,
                     )
+                if cacheable and cache_key and report.answer_markdown:
+                    try:
+                        await QueryCacheService.store(
+                            session,
+                            req.collection_id,
+                            collection_version,
+                            cache_key,
+                            req.question,
+                            req.mode,
+                            active_model,
+                            report,
+                        )
+                    except Exception as cache_err:
+                        logger.warning(
+                            "Failed to store query cache for run %s: %s",
+                            run_id,
+                            cache_err,
+                        )
                 await session.commit()
                 _schedule_otlp_export(run_id, trace_out, report.spans)
         except asyncio.CancelledError:
@@ -991,11 +1514,16 @@ async def get_research_run_spans(run_id: str, db: AsyncSession = Depends(get_db)
 
 @api_router.get("/health")
 async def health_check():
+    is_local_llm = settings.app_mode == "offline" or (
+        settings.app_mode == "openai_compatible"
+        and is_local_endpoint_url(settings.openai_compat_base_url)
+    )
     return {
         "status": "healthy",
         "app_name": settings.app_name,
         "app_mode": settings.app_mode,
-        "llm_model": settings.online_llm_model if settings.app_mode == "online" else settings.local_llm_model,
+        "llm_model": settings.active_llm_model,
+        "is_local_llm": is_local_llm,
         "circuit_breakers": circuit_registry.snapshot(settings.llm_circuit_cooldown_seconds),
     }
 
@@ -1007,6 +1535,13 @@ class SettingsUpdateRequest(BaseModel):
     clear_tavily_key: bool = False
     local_llm_model: Optional[str] = Field(default=None, max_length=128)
     online_llm_model: Optional[str] = Field(default=None, max_length=128)
+    openai_compat_base_url: Optional[str] = Field(default=None, max_length=512)
+    openai_compat_api_key: Optional[str] = Field(default=None, max_length=256)
+    clear_openai_compat_key: bool = False
+    openai_compat_model: Optional[str] = Field(default=None, max_length=128)
+    openai_compat_embedding_model: Optional[str] = Field(default=None, max_length=128)
+
+from app.services.secrets import SecretStore
 
 @api_router.get("/settings")
 async def get_settings():
@@ -1015,7 +1550,17 @@ async def get_settings():
         "has_gemini_key": bool(settings.gemini_api_key and settings.gemini_api_key.strip()),
         "has_tavily_key": bool(settings.tavily_api_key and settings.tavily_api_key.strip()),
         "local_llm_model": settings.local_llm_model,
-        "online_llm_model": settings.online_llm_model
+        "online_llm_model": settings.online_llm_model,
+        "openai_compat_base_url": settings.openai_compat_base_url,
+        "has_openai_compat_key": bool(
+            settings.openai_compat_api_key and settings.openai_compat_api_key.strip()
+        ),
+        "openai_compat_model": settings.openai_compat_model,
+        "openai_compat_embedding_model": settings.openai_compat_embedding_model,
+        "secret_storage_backend": SecretStore.active_backend(
+            use_os_keyring=settings.use_os_keyring
+        ),
+        "debug_mode": settings.debug,
     }
 
 
@@ -1058,13 +1603,35 @@ def update_env_file(env_path: Path, updates: dict):
                 tmp_file.write(payload)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
-            os.replace(tmp_name, env_path)
-        except Exception:
+            replaced = False
+            last_err: Optional[OSError] = None
+            for attempt in range(6):
+                try:
+                    os.replace(tmp_name, env_path)
+                    replaced = True
+                    break
+                except (PermissionError, OSError) as exc:
+                    last_err = exc
+                    time.sleep(0.02 * (attempt + 1))
+            if not replaced:
+                # Windows AV/watcher transient lock fallback under _env_write_lock
+                logger.warning(
+                    "os.replace on %s failed after retries (%s); falling back to direct write.",
+                    env_path.name,
+                    last_err,
+                )
+                env_path.write_text(payload, encoding="utf-8")
+                if os.name == "posix":
+                    try:
+                        os.chmod(env_path, 0o600)
+                    except OSError:
+                        pass
+        finally:
             try:
-                os.unlink(tmp_name)
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
             except OSError:
                 pass
-            raise
 
 @api_router.post("/settings")
 async def update_settings(req: SettingsUpdateRequest):
@@ -1074,15 +1641,22 @@ async def update_settings(req: SettingsUpdateRequest):
     new_tavily: Optional[str] = None
     new_local_model: Optional[str] = None
     new_online_model: Optional[str] = None
+    new_compat_base_url: Optional[str] = None
+    new_compat_api_key: Optional[str] = None
+    new_compat_model: Optional[str] = None
+    new_compat_embed_model: Optional[str] = None
     reset_cache = False
 
     if req.app_mode is not None:
         cleaned_mode = sanitize_config_str(req.app_mode)
-        if cleaned_mode in ("online", "offline"):
+        if cleaned_mode in ("online", "offline", "openai_compatible"):
             new_mode = cleaned_mode
             reset_cache = True
         else:
-            raise HTTPException(status_code=400, detail="Invalid app_mode. Must be 'online' or 'offline'.")
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid app_mode. Must be 'online', 'offline', or 'openai_compatible'.",
+            )
 
     if req.gemini_api_key is not None and "..." not in req.gemini_api_key and "***" not in req.gemini_api_key:
         cleaned_gemini = sanitize_config_str(req.gemini_api_key)
@@ -1120,7 +1694,54 @@ async def update_settings(req: SettingsUpdateRequest):
             new_online_model = cleaned_online
             reset_cache = True
 
+    if req.openai_compat_base_url is not None:
+        raw_url = req.openai_compat_base_url
+        if re.search(r"[\x00-\x1f\x7f\x85\u2028\u2029]", raw_url):
+            raise HTTPException(status_code=400, detail="Invalid openai_compat_base_url format.")
+        try:
+            new_compat_base_url = validate_openai_compat_base_url(raw_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        reset_cache = True
+
+    if (
+        req.openai_compat_api_key is not None
+        and "..." not in req.openai_compat_api_key
+        and "***" not in req.openai_compat_api_key
+    ):
+        cleaned_compat_key = sanitize_config_str(req.openai_compat_api_key)
+        if cleaned_compat_key:
+            if not re.fullmatch(r"[a-zA-Z0-9_\-.:]+", cleaned_compat_key):
+                raise HTTPException(status_code=400, detail="Invalid OpenAI-compatible API key format.")
+            new_compat_api_key = cleaned_compat_key
+            reset_cache = True
+
+    if req.openai_compat_model is not None:
+        cleaned_compat_model = sanitize_config_str(req.openai_compat_model)
+        if cleaned_compat_model and not re.fullmatch(r"[a-zA-Z0-9_.:\-/]+", cleaned_compat_model):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid openai_compat_model identifier. Only alphanumeric, colon, dash, underscore, slash, and dot characters allowed.",
+            )
+        new_compat_model = cleaned_compat_model
+        reset_cache = True
+
+    if req.openai_compat_embedding_model is not None:
+        cleaned_compat_embed = sanitize_config_str(req.openai_compat_embedding_model)
+        if cleaned_compat_embed and not re.fullmatch(r"[a-zA-Z0-9_.:\-/]+", cleaned_compat_embed):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid openai_compat_embedding_model identifier.",
+            )
+        new_compat_embed_model = cleaned_compat_embed
+
     # Apply validated updates
+    origin_changed = (
+        new_compat_base_url is not None
+        and normalize_url_origin(new_compat_base_url)
+        != normalize_url_origin(settings.openai_compat_base_url)
+    )
+    clear_compat_due_to_origin_change = origin_changed and new_compat_api_key is None
     if new_mode is not None:
         settings.app_mode = new_mode
     if req.clear_gemini_key:
@@ -1136,31 +1757,170 @@ async def update_settings(req: SettingsUpdateRequest):
         settings.local_llm_model = new_local_model
     if new_online_model is not None:
         settings.online_llm_model = new_online_model
+    if new_compat_base_url is not None:
+        settings.openai_compat_base_url = new_compat_base_url
+    if req.clear_openai_compat_key or clear_compat_due_to_origin_change:
+        settings.openai_compat_api_key = ""
+        reset_cache = True
+    elif new_compat_api_key is not None:
+        settings.openai_compat_api_key = new_compat_api_key
+    if new_compat_model is not None:
+        settings.openai_compat_model = new_compat_model
+    if new_compat_embed_model is not None:
+        settings.openai_compat_embedding_model = new_compat_embed_model
 
     if reset_cache:
         LLMClient.reset_model_cache()
     
+    # Persist secrets to OS keyring when enabled/available and scrub plaintext from .env.
+    # Otherwise fall back gracefully to .env (e.g. headless Docker/CI).
+    env_secret_values = {}
+    for env_key, attr_value, clear_flag in (
+        ("GEMINI_API_KEY", settings.gemini_api_key, req.clear_gemini_key),
+        ("TAVILY_API_KEY", settings.tavily_api_key, req.clear_tavily_key),
+        (
+            "OPENAI_COMPAT_API_KEY",
+            settings.openai_compat_api_key,
+            req.clear_openai_compat_key or clear_compat_due_to_origin_change,
+        ),
+    ):
+        if clear_flag or not attr_value:
+            SecretStore.delete_secret(env_key, use_os_keyring=settings.use_os_keyring)
+            env_secret_values[env_key] = ""
+        else:
+            stored_in_keyring = SecretStore.set_secret(
+                env_key, attr_value, use_os_keyring=settings.use_os_keyring
+            )
+            env_secret_values[env_key] = "" if stored_in_keyring else attr_value
+
     # Persist in-place safely without CRLF injection
     env_path = settings.env_file_path
     update_env_file(env_path, {
         "APP_MODE": settings.app_mode,
-        "GEMINI_API_KEY": settings.gemini_api_key,
-        "TAVILY_API_KEY": settings.tavily_api_key,
+        "GEMINI_API_KEY": env_secret_values["GEMINI_API_KEY"],
+        "TAVILY_API_KEY": env_secret_values["TAVILY_API_KEY"],
         "ONLINE_LLM_MODEL": settings.online_llm_model,
         "OLLAMA_BASE_URL": settings.ollama_base_url,
         "LOCAL_LLM_MODEL": settings.local_llm_model,
         "LOCAL_EMBEDDING_MODEL": settings.local_embedding_model,
+        "OPENAI_COMPAT_BASE_URL": settings.openai_compat_base_url,
+        "OPENAI_COMPAT_API_KEY": env_secret_values["OPENAI_COMPAT_API_KEY"],
+        "OPENAI_COMPAT_MODEL": settings.openai_compat_model,
+        "OPENAI_COMPAT_EMBEDDING_MODEL": settings.openai_compat_embedding_model,
     })
 
     return {
         "status": "success",
         "app_mode": settings.app_mode,
-        "llm_model": settings.online_llm_model if settings.app_mode == "online" else settings.local_llm_model
+        "llm_model": settings.active_llm_model,
+        "secret_storage_backend": SecretStore.active_backend(
+            use_os_keyring=settings.use_os_keyring
+        ),
     }
 
 
+class VerifyOpenAICompatRequest(BaseModel):
+    base_url: Optional[str] = Field(default=None, max_length=512)
+    api_key: Optional[str] = Field(default=None, max_length=256)
+    model: Optional[str] = Field(default=None, max_length=128)
+
+
+@api_router.post("/settings/verify-openai-compat")
+async def verify_openai_compat_endpoint(req: VerifyOpenAICompatRequest):
+    raw_url = (req.base_url if req.base_url is not None and req.base_url.strip() else settings.openai_compat_base_url).strip()
+    if not raw_url:
+        return {"valid": False, "error": "Please enter an OpenAI-compatible Base URL (e.g. http://localhost:1234/v1)."}
+    try:
+        base_url = validate_openai_compat_base_url(raw_url)
+    except ValueError as exc:
+        return {"valid": False, "error": str(exc)}
+
+    provided_key = (req.api_key or "").strip()
+    using_saved_key = not provided_key or "..." in provided_key or "***" in provided_key
+    same_saved_origin = (
+        bool(settings.openai_compat_base_url)
+        and normalize_url_origin(base_url) == normalize_url_origin(settings.openai_compat_base_url)
+    )
+    if using_saved_key:
+        key_to_use = settings.openai_compat_api_key if same_saved_origin else ""
+    else:
+        key_to_use = provided_key
+    target_model = (req.model or settings.openai_compat_model or "").strip()
+    safe_base_url = strip_url_userinfo(base_url)
+
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    if key_to_use:
+        headers["Authorization"] = f"Bearer {key_to_use}"
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=6.0,
+            trust_env=False,
+            transport=PinnedOpenAICompatHTTPTransport(),
+        ) as client:
+            resp = await client.get(f"{base_url}/models", headers=headers)
+            if resp.status_code in (401, 403):
+                return {"valid": False, "error": f"Endpoint rejected the API key (HTTP {resp.status_code})."}
+            if resp.status_code in (404, 405):
+                # Some servers omit /models — try a tiny chat ping if a model is provided
+                if not target_model:
+                    return {
+                        "valid": True,
+                        "message": f"Connected to {safe_base_url} (server does not expose /models; enter a model ID manually).",
+                        "available_models": [],
+                        "model_found": None,
+                    }
+                ping = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": target_model,
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "max_tokens": 1,
+                        "stream": False,
+                    },
+                )
+                if ping.status_code in (401, 403):
+                    return {"valid": False, "error": f"Endpoint rejected the API key (HTTP {ping.status_code})."}
+                if ping.status_code < 400:
+                    return {
+                        "valid": True,
+                        "message": f"Connected to {safe_base_url} • '{target_model}' responded!",
+                        "available_models": [],
+                        "model_found": True,
+                    }
+                return {"valid": False, "error": f"Endpoint returned HTTP {ping.status_code} for model '{target_model}'."}
+            resp.raise_for_status()
+            if len(resp.content) > 512 * 1024:
+                return {"valid": False, "error": "Endpoint /models response exceeded maximum allowed size."}
+            data = resp.json()
+            raw_models = data.get("data") if isinstance(data, dict) else []
+            available = [
+                str(m.get("id"))
+                for m in (raw_models or [])
+                if isinstance(m, dict) and m.get("id")
+            ][:40]
+            model_found = (target_model in available) if (target_model and available) else None
+            msg = f"Connected! Discovered {len(available)} model(s) at {safe_base_url}."
+            if target_model and model_found is True:
+                msg = f"Connected! Model '{target_model}' is available ({len(available)} total)."
+            elif target_model and model_found is False:
+                msg = f"Connected ({len(available)} models found), but '{target_model}' was not listed."
+            return {
+                "valid": True,
+                "message": msg,
+                "available_models": available,
+                "model_found": model_found,
+            }
+    except httpx.TimeoutException:
+        return {"valid": False, "error": f"Timed out connecting to {safe_base_url}."}
+    except Exception as e:
+        logger.warning("OpenAI-compatible endpoint verification failed (%s)", type(e).__name__)
+        return {"valid": False, "error": f"Could not reach endpoint at {safe_base_url}. Ensure the server is running and URL includes /v1."}
+
+
 class VerifyKeyRequest(BaseModel):
-    key: Optional[str] = None
+    key: Optional[str] = Field(default=None, max_length=256)
 
 
 @api_router.post("/settings/verify-gemini")
@@ -1206,9 +1966,6 @@ async def verify_gemini_key(req: VerifyKeyRequest):
         if not chosen:
             chosen = next((m for m in available if "flash" in m), available[0])
 
-        if using_saved_key or key_to_test == settings.gemini_api_key:
-            settings.online_llm_model = chosen
-            LLMClient.reset_model_cache()
         await client.aio.models.generate_content(model=chosen, contents="Ping")
         return {
             "valid": True,
@@ -1216,7 +1973,7 @@ async def verify_gemini_key(req: VerifyKeyRequest):
             "detected_model": chosen,
         }
     except Exception as e:
-        logger.warning("Gemini key verification failed: %s", e)
+        logger.warning("Gemini key verification failed (%s)", type(e).__name__)
         err_lower = str(e).lower()
         if any(tok in err_lower for tok in ("api key", "invalid", "401", "403")):
             return {"valid": False, "error": "Gemini API key appears invalid or unauthorized."}
@@ -1239,11 +1996,18 @@ async def reset_all_data(
             detail="Confirmation phrase mismatch. Please provide 'CONFIRM_PERMANENT_RESET' to perform a data wipe."
         )
     try:
+        # Cancel any in-flight research tasks before wiping database tables
+        for rid, task in list(_active_run_tasks.items()):
+            if not task.done():
+                task.cancel()
+        _active_run_tasks.clear()
 
         # Delete from all tables in proper order
         await db.execute(delete(ChunkEntity))
         await db.execute(delete(DocumentEntity))
+        await db.execute(delete(MemoryEdgeEntity))
         await db.execute(delete(CollectionMemoryEntity))
+        await db.execute(delete(QueryCacheEntity))
         await db.execute(delete(RunSpanEntity))
         await db.execute(delete(ResearchRunEntity))
         await db.execute(delete(CollectionEntity))
@@ -1366,6 +2130,80 @@ async def get_provider_status():
             "detail": f"Ollama running • {configured_model} ready",
         }
 
+    if settings.app_mode == "openai_compatible":
+        base_url = settings.openai_compat_base_url.rstrip("/")
+        configured_model = settings.openai_compat_model.strip()
+        if not base_url or not configured_model:
+            return {
+                "mode": "openai_compatible",
+                "ready": False,
+                "status": "missing_config",
+                "model": configured_model or "unconfigured",
+                "detail": "Set Base URL and Model Name in API Keys & Models",
+            }
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if settings.openai_compat_api_key:
+            headers["Authorization"] = f"Bearer {settings.openai_compat_api_key}"
+        try:
+            async with httpx.AsyncClient(
+                timeout=4.0,
+                trust_env=False,
+                transport=PinnedOpenAICompatHTTPTransport(),
+            ) as client:
+                resp = await client.get(f"{base_url}/models", headers=headers)
+            if resp.status_code in (401, 403):
+                return {
+                    "mode": "openai_compatible",
+                    "ready": False,
+                    "status": "invalid_key",
+                    "model": configured_model,
+                    "detail": f"Endpoint rejected API key (HTTP {resp.status_code})",
+                }
+            if resp.status_code in (404, 405):
+                return {
+                    "mode": "openai_compatible",
+                    "ready": True,
+                    "status": "ready",
+                    "model": configured_model,
+                    "detail": f"Endpoint reachable • {configured_model}",
+                }
+            if resp.status_code >= 400:
+                return {
+                    "mode": "openai_compatible",
+                    "ready": False,
+                    "status": "unreachable",
+                    "model": configured_model,
+                    "detail": f"Endpoint returned HTTP {resp.status_code}",
+                }
+            data = resp.json()
+            raw_models = data.get("data") if isinstance(data, dict) else []
+            available = [
+                str(m.get("id")) for m in (raw_models or []) if isinstance(m, dict) and m.get("id")
+            ]
+            if available and configured_model not in available:
+                return {
+                    "mode": "openai_compatible",
+                    "ready": False,
+                    "status": "model_unavailable",
+                    "model": configured_model,
+                    "detail": f"Endpoint reachable, but '{configured_model}' is not listed",
+                }
+            return {
+                "mode": "openai_compatible",
+                "ready": True,
+                "status": "ready",
+                "model": configured_model,
+                "detail": f"BYO endpoint ready • {configured_model}",
+            }
+        except Exception:
+            return {
+                "mode": "openai_compatible",
+                "ready": False,
+                "status": "unreachable",
+                "model": configured_model,
+                "detail": f"Could not reach {strip_url_userinfo(base_url)}",
+            }
+
     # Online mode (Gemini) — uses models.list() only (zero generation quota cost)
     configured_model = settings.online_llm_model or "gemini-helium"
     if not settings.gemini_api_key:
@@ -1433,7 +2271,7 @@ async def get_provider_status():
 async def pull_ollama_model(req: OllamaPullRequest):
     """Triggers downloading / pulling a local model into Ollama."""
     model_name = req.model_name.strip()
-    if not re.match(r"^[a-zA-Z0-9_.:\-/]+$", model_name):
+    if not re.fullmatch(r"[a-zA-Z0-9_.:\-/]+", model_name):
         raise HTTPException(
             status_code=400,
             detail="Invalid model identifier format. Use alphanumeric, dot, colon, hyphen, slash."

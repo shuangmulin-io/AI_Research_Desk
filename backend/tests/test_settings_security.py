@@ -75,3 +75,36 @@ def test_update_gemini_key_invalidates_model_cache():
     res = client.post("/api/settings", json={"app_mode": "online", "gemini_api_key": "AIzaSyTestKey_12345"})
     assert res.status_code == 200
     assert LLMClient._active_model is None
+
+
+def test_update_env_file_retries_transient_windows_permission_error(tmp_path: Path, monkeypatch):
+    import os
+    from app.api.router import update_env_file
+
+    env_path = tmp_path / ".env"
+    env_path.write_text("APP_MODE=online\n", encoding="utf-8")
+
+    # Case 1: first 2 os.replace calls fail with WinError 5, 3rd succeeds
+    real_replace = os.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(src, dst):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise PermissionError(5, "Access is denied")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    update_env_file(env_path, {"APP_MODE": "openai_compatible"})
+    assert attempts["count"] == 3
+    assert "APP_MODE=openai_compatible" in env_path.read_text(encoding="utf-8")
+    assert list(tmp_path.glob(".env.tmp.*")) == []
+
+    # Case 2: persistent PermissionError falls back to direct write without orphan temp files
+    def always_denied(src, dst):
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(os, "replace", always_denied)
+    update_env_file(env_path, {"APP_MODE": "offline"})
+    assert "APP_MODE=offline" in env_path.read_text(encoding="utf-8")
+    assert list(tmp_path.glob(".env.tmp.*")) == []

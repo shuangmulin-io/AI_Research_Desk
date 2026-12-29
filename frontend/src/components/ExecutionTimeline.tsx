@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import { EvidenceItem, RunSpan } from "@/lib/api";
 import {
   Brain,
@@ -10,6 +10,7 @@ import {
   CheckCircle,
   Loader2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Terminal,
   GitBranch,
@@ -36,11 +37,13 @@ export interface TracePlan {
 
 interface Props {
   currentStage: string;
+  runStatus?: "idle" | "running" | "completed" | "cancelled" | "failed";
   events: TimelineEvent[];
   isRunning?: boolean;
   plan?: TracePlan | null;
   retrievedEvidence?: EvidenceItem[];
   spans?: RunSpan[];
+  onInspectEvidence?: (ev: EvidenceItem) => void;
 }
 
 const STAGE_STYLE: Record<string, { label: string; badge: string; bar: string }> = {
@@ -100,15 +103,37 @@ const PLAIN_ENGLISH_STAGE_HINTS: Record<string, string> = {
 
 export const ExecutionTimeline: React.FC<Props> = ({
   currentStage,
+  runStatus = "idle",
   events,
   isRunning = false,
   plan = null,
   retrievedEvidence = [],
   spans = [],
+  onInspectEvidence,
 }) => {
   const [showLogs, setShowLogs] = useState(true);
-  const [activeTab, setActiveTab] = useState<"log" | "trace" | "spans">("log");
-  const [expandedSpanId, setExpandedSpanId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"log" | "trace" | "spans" | null>(null);
+  const [expandedSpanIds, setExpandedSpanIds] = useState<Set<string>>(() => new Set());
+
+  const allSpansExpanded = spans.length > 0 && spans.every((s) => expandedSpanIds.has(s.span_id));
+  const toggleSpanExpanded = (spanId: string) => {
+    setExpandedSpanIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(spanId)) {
+        next.delete(spanId);
+      } else {
+        next.add(spanId);
+      }
+      return next;
+    });
+  };
+  const toggleAllSpans = () => {
+    if (allSpansExpanded) {
+      setExpandedSpanIds(new Set());
+    } else {
+      setExpandedSpanIds(new Set(spans.map((s) => s.span_id)));
+    }
+  };
 
   const stages = [
     { id: "planning", step: "1", title: "Query Strategy", subtitle: "Decompose & Plan", icon: Brain },
@@ -135,16 +160,15 @@ export const ExecutionTimeline: React.FC<Props> = ({
   };
 
   const currentIndex = getStageIndex(currentStage);
-  const isComplete = currentStage === "completed";
-  const activeHint = isRunning && !isComplete ? PLAIN_ENGLISH_STAGE_HINTS[currentStage] : null;
+  const isCancelled = runStatus === "cancelled";
+  const isFailed = runStatus === "failed";
+  const isComplete = !isCancelled && !isFailed && (runStatus === "completed" || currentStage === "completed");
+  const isTerminal = isComplete || isCancelled || isFailed;
+  const activeHint = isRunning && !isTerminal ? PLAIN_ENGLISH_STAGE_HINTS[currentStage] : null;
   const hasTraceData = Boolean(plan?.subquestions?.length) || retrievedEvidence.length > 0;
 
-  useEffect(() => {
-    if (events.length === 0 && !hasTraceData && spans.length > 0) {
-      setActiveTab("spans");
-      setShowLogs(true);
-    }
-  }, [events.length, hasTraceData, spans.length]);
+  const effectiveTab: "log" | "trace" | "spans" =
+    activeTab ?? (events.length === 0 && !hasTraceData && spans.length > 0 ? "spans" : "log");
 
   const totalSpanDurationMs =
     spans.length > 0
@@ -171,7 +195,17 @@ export const ExecutionTimeline: React.FC<Props> = ({
       {/* Header */}
       <div className="flex items-center justify-between mb-5">
         <div className="flex items-center gap-2">
-          <div className={`w-2 h-2 rounded-full ${isComplete ? "bg-emerald-400" : "bg-blue-400 animate-ping"}`} />
+          <div
+            className={`w-2 h-2 rounded-full ${
+              isComplete
+                ? "bg-emerald-400"
+                : isCancelled
+                ? "bg-amber-400"
+                : isFailed
+                ? "bg-red-400"
+                : "bg-blue-400 animate-ping"
+            }`}
+          />
           <h3 className="text-xs font-bold tracking-widest text-slate-300 uppercase">
             Agent Execution Pipeline
           </h3>
@@ -180,10 +214,20 @@ export const ExecutionTimeline: React.FC<Props> = ({
           className={`text-xs font-mono px-3 py-1 rounded-full border transition-all ${
             isComplete
               ? "text-emerald-400 bg-emerald-500/10 border-emerald-500/30 font-semibold"
+              : isCancelled
+              ? "text-amber-300 bg-amber-500/10 border-amber-500/30 font-semibold"
+              : isFailed
+              ? "text-red-300 bg-red-500/10 border-red-500/30 font-semibold"
               : "text-blue-400 bg-blue-500/10 border-blue-500/30 animate-pulse"
           }`}
         >
-          {isComplete ? "✓ Execution Complete" : "⚡ Multi-Agent Streaming"}
+          {isComplete
+            ? "✓ Execution Complete"
+            : isCancelled
+            ? "Run Cancelled"
+            : isFailed
+            ? "Run Failed"
+            : "⚡ Multi-Agent Streaming"}
         </span>
       </div>
 
@@ -191,8 +235,11 @@ export const ExecutionTimeline: React.FC<Props> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
         {stages.map((stage, idx) => {
           const Icon = stage.icon;
-          const isDone = currentIndex > idx || isComplete;
-          const isCurrent = currentIndex === idx && !isComplete;
+          const isDone = isComplete || currentIndex > idx;
+          const isCurrent = !isTerminal && currentIndex === idx;
+          const isCancelledStage = isCancelled && currentIndex === idx;
+          const isFailedStage = isFailed && currentIndex === idx;
+          const isSkipped = (isCancelled || isFailed) && currentIndex < idx;
 
           return (
             <div
@@ -200,8 +247,14 @@ export const ExecutionTimeline: React.FC<Props> = ({
               className={`flex items-center gap-3.5 p-4 rounded-2xl border transition-all relative overflow-hidden ${
                 isDone
                   ? "bg-emerald-950/20 border-emerald-500/30 text-emerald-300"
+                  : isCancelledStage
+                  ? "bg-amber-950/20 border-amber-500/40 text-amber-200"
+                  : isFailedStage
+                  ? "bg-red-950/20 border-red-500/40 text-red-200"
                   : isCurrent
                   ? "bg-blue-950/30 border-blue-500/60 text-blue-200 shadow-xl shadow-blue-500/10"
+                  : isSkipped
+                  ? "bg-slate-900/30 border-slate-800/60 text-slate-500 opacity-70"
                   : "bg-slate-900/40 border-slate-800/80 text-slate-500"
               }`}
             >
@@ -209,6 +262,10 @@ export const ExecutionTimeline: React.FC<Props> = ({
                 className={`p-2.5 rounded-xl shrink-0 transition-all ${
                   isDone
                     ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30"
+                    : isCancelledStage
+                    ? "bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                    : isFailedStage
+                    ? "bg-red-500/20 text-red-300 border border-red-500/30"
                     : isCurrent
                     ? "bg-blue-500/20 text-blue-400 border border-blue-500/40 shadow-md shadow-blue-500/20"
                     : "bg-slate-800/80 text-slate-600 border border-slate-700/40"
@@ -216,6 +273,10 @@ export const ExecutionTimeline: React.FC<Props> = ({
               >
                 {isDone ? (
                   <CheckCircle className="w-5 h-5 text-emerald-400" />
+                ) : isCancelledStage ? (
+                  <Slash className="w-5 h-5 text-amber-400" />
+                ) : isFailedStage ? (
+                  <AlertTriangle className="w-5 h-5 text-red-400" />
                 ) : isCurrent ? (
                   <Loader2 className="w-5 h-5 animate-spin text-blue-400" />
                 ) : (
@@ -233,12 +294,26 @@ export const ExecutionTimeline: React.FC<Props> = ({
                   className={`text-[11px] leading-snug mt-0.5 ${
                     isDone
                       ? "text-emerald-400/80 font-medium"
+                      : isCancelledStage
+                      ? "text-amber-300 font-medium"
+                      : isFailedStage
+                      ? "text-red-300 font-medium"
                       : isCurrent
                       ? "text-blue-300 font-medium"
                       : "text-slate-500"
                   }`}
                 >
-                  {isDone ? "Completed" : isCurrent ? "In progress..." : stage.subtitle}
+                  {isDone
+                    ? "Completed"
+                    : isCancelledStage
+                    ? "Cancelled"
+                    : isFailedStage
+                    ? "Failed"
+                    : isCurrent
+                    ? "In progress..."
+                    : isSkipped
+                    ? "Skipped"
+                    : stage.subtitle}
                 </div>
               </div>
             </div>
@@ -266,7 +341,7 @@ export const ExecutionTimeline: React.FC<Props> = ({
                   setShowLogs(true);
                 }}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-mono transition-colors cursor-pointer border ${
-                  activeTab === "log" && showLogs
+                  effectiveTab === "log" && showLogs
                     ? "bg-slate-800 text-blue-300 border-slate-700"
                     : "text-slate-400 border-transparent hover:text-slate-200 hover:bg-slate-900"
                 }`}
@@ -282,7 +357,7 @@ export const ExecutionTimeline: React.FC<Props> = ({
                   setShowLogs(true);
                 }}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-mono transition-colors cursor-pointer border ${
-                  activeTab === "trace" && showLogs
+                  effectiveTab === "trace" && showLogs
                     ? "bg-slate-800 text-emerald-300 border-slate-700"
                     : "text-slate-400 border-transparent hover:text-slate-200 hover:bg-slate-900"
                 }`}
@@ -298,7 +373,7 @@ export const ExecutionTimeline: React.FC<Props> = ({
                   setShowLogs(true);
                 }}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-mono transition-colors cursor-pointer border ${
-                  activeTab === "spans" && showLogs
+                  effectiveTab === "spans" && showLogs
                     ? "bg-slate-800 text-violet-300 border-slate-700"
                     : "text-slate-400 border-transparent hover:text-slate-200 hover:bg-slate-900"
                 }`}
@@ -318,19 +393,27 @@ export const ExecutionTimeline: React.FC<Props> = ({
             </button>
           </div>
 
-          {showLogs && activeTab === "log" && (
-            <div className="max-h-36 overflow-y-auto space-y-1.5 font-mono text-xs pr-1 bg-slate-950/80 p-3.5 rounded-2xl border border-slate-900 shadow-inner">
-              {events.map((e, i) => (
-                <div key={i} className="flex items-start gap-2 text-slate-300 leading-relaxed">
-                  <span className="text-blue-400 shrink-0 font-bold">❯</span>
-                  <span className="break-all">{e.message}</span>
+          {showLogs && (
+            <div className="h-80 rounded-2xl border border-slate-900 bg-slate-950/80 shadow-inner overflow-hidden">
+          {effectiveTab === "log" && (
+            <div className="h-full overflow-y-auto space-y-1.5 font-mono text-xs p-3.5">
+              {events.length === 0 ? (
+                <div className="text-slate-500 text-xs font-sans">
+                  Live activity log entries are captured during active runs.
                 </div>
-              ))}
+              ) : (
+                events.map((e, i) => (
+                  <div key={i} className="flex items-start gap-2 text-slate-300 leading-relaxed">
+                    <span className="text-blue-400 shrink-0 font-bold">❯</span>
+                    <span className="break-all">{e.message}</span>
+                  </div>
+                ))
+              )}
             </div>
           )}
 
-          {showLogs && activeTab === "trace" && (
-            <div className="max-h-60 overflow-y-auto space-y-3 bg-slate-950/80 p-4 rounded-2xl border border-slate-900 shadow-inner text-xs">
+          {effectiveTab === "trace" && (
+            <div className="h-full overflow-y-auto space-y-3 p-4 text-xs">
               {plan?.subquestions && plan.subquestions.length > 0 && (
                 <div className="space-y-2">
                   <div className="text-[11px] font-bold uppercase tracking-wider text-blue-400">
@@ -385,7 +468,18 @@ export const ExecutionTimeline: React.FC<Props> = ({
                             </span>
                           </div>
                         </div>
-                        <div className="text-[10px] text-slate-500 font-mono truncate">{ev.locator}</div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-[10px] text-slate-500 font-mono truncate">{ev.locator}</div>
+                          {onInspectEvidence && ev.source_type === "internal_upload" && ev.source_id && (
+                            <button
+                              type="button"
+                              onClick={() => onInspectEvidence(ev)}
+                              className="text-[10px] font-semibold text-blue-300 hover:text-blue-200 underline shrink-0 cursor-pointer"
+                            >
+                              View
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -400,8 +494,8 @@ export const ExecutionTimeline: React.FC<Props> = ({
             </div>
           )}
 
-          {showLogs && activeTab === "spans" && (
-            <div className="max-h-72 overflow-y-auto space-y-2.5 bg-slate-950/80 p-4 rounded-2xl border border-slate-900 shadow-inner text-xs">
+          {effectiveTab === "spans" && (
+            <div className="h-full overflow-y-auto space-y-2.5 p-4 text-xs">
               {spans.length === 0 ? (
                 <div className="text-slate-500 text-xs">
                   Span timing and token breakdown will appear as each stage completes.
@@ -421,11 +515,23 @@ export const ExecutionTimeline: React.FC<Props> = ({
                         {totalSpanCost > 0 ? `$${totalSpanCost.toFixed(4)}` : "$0.00 (Offline/Est.)"}
                       </span>
                     </div>
-                    {slowestSpan && (
-                      <span className="px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px]">
-                        Slowest: {slowestSpan.stage} • {slowestPct}%
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[10px] text-slate-500 font-sans hidden sm:inline">
+                        Click a stage for details
                       </span>
-                    )}
+                      <button
+                        type="button"
+                        onClick={toggleAllSpans}
+                        className="px-2 py-0.5 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-[10px] text-slate-300 hover:text-white cursor-pointer transition-colors"
+                      >
+                        {allSpansExpanded ? "Collapse all" : "Expand all"}
+                      </button>
+                      {slowestSpan && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px]">
+                          Slowest: {slowestSpan.stage} • {slowestPct}%
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {/* Waterfall Rows */}
@@ -445,20 +551,31 @@ export const ExecutionTimeline: React.FC<Props> = ({
                       const offsetPct = Math.min(98, Math.max(0, ((sp.start_ms || 0) / totalSpanDurationMs) * 100));
                       const rawWidthPct = ((sp.duration_ms || 0) / totalSpanDurationMs) * 100;
                       const widthPct = Math.min(100 - offsetPct, Math.max(2, rawWidthPct));
-                      const isExpanded = expandedSpanId === sp.span_id;
+                      const isExpanded = expandedSpanIds.has(sp.span_id);
+                      const isOpen = isExpanded || sp.status !== "ok";
                       const attrEntries = Object.entries(sp.attributes || {});
 
                       return (
                         <div
                           key={sp.span_id}
-                          className="rounded-xl bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 transition-colors overflow-hidden"
+                          className={`rounded-xl border transition-colors overflow-hidden ${
+                            isOpen
+                              ? "bg-slate-900/80 border-slate-700"
+                              : "bg-slate-900/60 border-slate-800/80 hover:border-slate-700 hover:bg-slate-800/40"
+                          }`}
                         >
                           <button
                             type="button"
-                            onClick={() => setExpandedSpanId(isExpanded ? null : sp.span_id)}
+                            aria-expanded={isOpen}
+                            onClick={() => toggleSpanExpanded(sp.span_id)}
                             className="w-full px-3 py-2 grid grid-cols-12 items-center gap-2 text-left cursor-pointer"
                           >
-                            <div className="col-span-5 sm:col-span-4 flex items-center gap-2 min-w-0">
+                            <div className="col-span-5 sm:col-span-4 flex items-center gap-1.5 min-w-0">
+                              {isOpen ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              )}
                               <span className={`px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold shrink-0 ${style.badge}`}>
                                 {style.label}
                               </span>
@@ -494,7 +611,7 @@ export const ExecutionTimeline: React.FC<Props> = ({
                             </div>
                           </button>
 
-                          {(isExpanded || sp.status !== "ok") && (
+                          {isOpen && (
                             <div className="px-3 pb-2.5 pt-1 border-t border-slate-800/60 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
                               <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
                                 {sp.start_ms}ms → {sp.end_ms}ms
@@ -535,6 +652,8 @@ export const ExecutionTimeline: React.FC<Props> = ({
                   </div>
                 </>
               )}
+            </div>
+          )}
             </div>
           )}
         </div>

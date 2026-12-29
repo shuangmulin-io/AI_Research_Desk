@@ -19,11 +19,15 @@ class CollectionEntity(Base):
     workspace_id = Column(String(36), ForeignKey("workspaces.id"), nullable=False)
     name = Column(String(255), nullable=False)
     description = Column(Text, default="")
+    version = Column(Integer, nullable=False, default=1, server_default="1")
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     
     workspace = relationship("WorkspaceEntity", back_populates="collections")
     documents = relationship("DocumentEntity", back_populates="collection", cascade="all, delete-orphan")
     memories = relationship("CollectionMemoryEntity", back_populates="collection", cascade="all, delete-orphan")
+    memory_edges = relationship("MemoryEdgeEntity", back_populates="collection", cascade="all, delete-orphan")
+    query_caches = relationship("QueryCacheEntity", back_populates="collection", cascade="all, delete-orphan")
+    runs = relationship("ResearchRunEntity", back_populates="collection", cascade="all, delete-orphan")
 
 class DocumentEntity(Base):
     __tablename__ = "documents"
@@ -65,6 +69,7 @@ class ResearchRunEntity(Base):
     metrics_json = Column(Text, default="{}")
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
+    collection = relationship("CollectionEntity", back_populates="runs")
     spans = relationship("RunSpanEntity", back_populates="run", cascade="all, delete-orphan")
 
 
@@ -107,3 +112,40 @@ class CollectionMemoryEntity(Base):
     updated_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
     collection = relationship("CollectionEntity", back_populates="memories")
+    edges = relationship("MemoryEdgeEntity", back_populates="memory", cascade="all, delete-orphan")
+
+
+class MemoryEdgeEntity(Base):
+    __tablename__ = "memory_edges"
+    id = Column(String(64), primary_key=True)
+    collection_id = Column(String(36), ForeignKey("collections.id", ondelete="CASCADE"), nullable=False, index=True)
+    memory_id = Column(String(64), ForeignKey("collection_memories.id", ondelete="CASCADE"), nullable=False, index=True)
+    document_id = Column(String(36), nullable=False, index=True)
+    subject = Column(String(160), nullable=False)
+    subject_norm = Column(String(160), nullable=False, index=True)
+    relation = Column(String(80), nullable=False)
+    object = Column(String(200), nullable=False)
+    object_norm = Column(String(200), nullable=False, index=True)
+    edge_hash = Column(String(64), nullable=False, index=True)
+    confidence = Column(Float, default=1.0)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+    collection = relationship("CollectionEntity", back_populates="memory_edges")
+    memory = relationship("CollectionMemoryEntity", back_populates="edges")
+
+
+class QueryCacheEntity(Base):
+    __tablename__ = "query_cache"
+    id = Column(String(64), primary_key=True)
+    collection_id = Column(String(36), ForeignKey("collections.id", ondelete="CASCADE"), nullable=False, index=True)
+    collection_version = Column(Integer, nullable=False, default=1)
+    cache_key = Column(String(64), nullable=False, index=True)
+    question = Column(Text, nullable=False)
+    mode = Column(String(32), nullable=False, default="detailed")
+    model = Column(String(128), nullable=False, default="")
+    report_json = Column(Text, nullable=False)
+    hit_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    last_hit_at = Column(DateTime, nullable=True)
+
+    collection = relationship("CollectionEntity", back_populates="query_caches")

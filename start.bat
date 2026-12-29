@@ -27,7 +27,7 @@ if not exist venv (
     venv\Scripts\python -m pip install --upgrade pip >nul 2>&1
     venv\Scripts\pip install -r requirements.txt
 ) else (
-    venv\Scripts\python -c "import fastapi, alembic" >nul 2>&1
+    venv\Scripts\python -c "import fastapi, alembic, ddgs, defusedxml, keyring" >nul 2>&1
     if %errorlevel% neq 0 (
         echo [*] Installing missing backend dependencies...
         venv\Scripts\pip install -r requirements.txt
@@ -94,7 +94,7 @@ echo.
 echo ========================================================
 echo   AI Research Desk is now running!
 echo   - Workspace URL: http://localhost:3000
-echo   - Backend Docs:  http://localhost:8000/docs
+echo   - Backend API:   http://localhost:8000/api/health (set DEBUG=true in backend/.env for /docs)
 echo ========================================================
 ping 127.0.0.1 -n 4 >nul
 exit

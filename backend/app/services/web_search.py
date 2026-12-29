@@ -6,11 +6,11 @@ from typing import Any, Iterable, List, Optional
 from urllib.parse import urljoin, urlparse
 import httpcore
 import httpx
-from app.core.config import settings
+from app.core.config import is_blocked_metadata_or_special_ip, settings
 from app.models.schemas import EvidenceItem
 
 try:
-    from duckduckgo_search import DDGS
+    from ddgs import DDGS
 except ImportError:
     DDGS = None
 
@@ -36,6 +36,8 @@ class SSRFBlockedError(httpx.ConnectError):
 
 
 def _is_public_ip(ip_str: str) -> bool:
+    if is_blocked_metadata_or_special_ip(ip_str):
+        return False
     ip = ipaddress.ip_address(ip_str)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
@@ -48,6 +50,16 @@ def _is_public_ip(ip_str: str) -> bool:
         or ip.is_multicast
         or ip.is_unspecified
     )
+
+
+def _safe_http_result_url(raw_url: str) -> str:
+    if not raw_url:
+        return ""
+    try:
+        parsed = urlparse(raw_url)
+        return raw_url if parsed.scheme.lower() in ("http", "https") else ""
+    except Exception:
+        return ""
 
 
 def resolve_safe_public_ips(hostname: str, port: Optional[int] = None) -> List[str]:
@@ -186,6 +198,102 @@ class PinnedPublicHTTPTransport(httpx.AsyncHTTPTransport):
         )
 
 
+class PinnedOpenAICompatNetworkBackend(httpcore.AsyncNetworkBackend):
+    """DNS-pinned backend for BYO OpenAI-compatible endpoints (allows localhost/LAN, blocks metadata/NAT64/special IPs)."""
+
+    def __init__(self, inner: Optional[httpcore.AsyncNetworkBackend] = None):
+        self._inner = inner or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: Optional[float] = None,
+        local_address: Optional[str] = None,
+        socket_options: Optional[Iterable[Any]] = None,
+    ) -> httpcore.AsyncNetworkStream:
+        def _resolve() -> List[str]:
+            addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            if not addr_info:
+                return []
+            resolved: List[str] = []
+            seen = set()
+            for _, _, _, _, sockaddr in addr_info:
+                ip_str = sockaddr[0]
+                if is_blocked_metadata_or_special_ip(ip_str):
+                    return []
+                if ip_str not in seen:
+                    seen.add(ip_str)
+                    resolved.append(ip_str)
+            return resolved
+
+        try:
+            pinned_ips = await asyncio.to_thread(_resolve)
+        except Exception:
+            pinned_ips = []
+        if not pinned_ips:
+            raise SSRFBlockedError(f"Blocked metadata/special or unresolvable host: {host}")
+
+        last_err: Optional[Exception] = None
+        for ip_literal in pinned_ips:
+            try:
+                return await self._inner.connect_tcp(
+                    host=ip_literal,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_err = exc
+        assert last_err is not None
+        raise last_err
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: Optional[float] = None,
+        socket_options: Optional[Iterable[Any]] = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise SSRFBlockedError("Unix domain sockets are disabled for LLM endpoint requests.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class PinnedOpenAICompatHTTPTransport(httpx.AsyncHTTPTransport):
+    """httpx AsyncHTTPTransport bound to PinnedOpenAICompatNetworkBackend."""
+
+    def __init__(
+        self,
+        verify: Any = True,
+        cert: Any = None,
+        limits: httpx.Limits = httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        network_backend: Optional[PinnedOpenAICompatNetworkBackend] = None,
+    ):
+        super().__init__(
+            verify=verify,
+            cert=cert,
+            trust_env=False,
+            http1=True,
+            http2=False,
+            limits=limits,
+            retries=0,
+        )
+        self._network_backend = network_backend or PinnedOpenAICompatNetworkBackend()
+        ssl_context = httpx.create_ssl_context(verify=verify, cert=cert, trust_env=False)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
+            http1=True,
+            http2=False,
+            retries=0,
+            network_backend=self._network_backend,
+        )
+
+
 async def is_safe_public_url_async(url: str) -> bool:
     """Async wrapper around is_safe_public_url to avoid blocking the event loop on DNS resolution."""
     return await asyncio.to_thread(is_safe_public_url, url)
@@ -219,7 +327,11 @@ class WebSearchService:
                 for _ in range(max_redirects + 1):
                     if not await is_safe_public_url_async(current_url):
                         return None
-                    async with client.stream("GET", current_url) as resp:
+                    async with client.stream(
+                        "GET",
+                        current_url,
+                        headers={"Accept-Encoding": "identity"},
+                    ) as resp:
                         if resp.status_code in _REDIRECT_STATUS_CODES:
                             location = resp.headers.get("location")
                             if not location:
@@ -229,7 +341,7 @@ class WebSearchService:
                         if not (200 <= resp.status_code < 400):
                             return None
                         content_type = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                        if content_type and content_type not in _ALLOWED_HTML_CONTENT_TYPES:
+                        if not content_type or content_type not in _ALLOWED_HTML_CONTENT_TYPES:
                             return None
                         chunks: List[bytes] = []
                         total = 0
@@ -282,7 +394,7 @@ class WebSearchService:
     async def _search_tavily(cls, query: str, max_results: int) -> List[EvidenceItem]:
         evidence: List[EvidenceItem] = []
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
                 res = await client.post(
                     "https://api.tavily.com/search",
                     json={
@@ -295,7 +407,7 @@ class WebSearchService:
                 )
                 data = res.json()
                 for idx, r in enumerate(data.get("results", [])):
-                    url = r.get("url", "")
+                    url = _safe_http_result_url(r.get("url", ""))
                     title = r.get("title", "Web Source")
                     content = r.get("content", "")
 
@@ -324,7 +436,7 @@ class WebSearchService:
             results = await asyncio.to_thread(_ddgs_search_sync, query, max_results)
 
             for idx, r in enumerate(results):
-                url = r.get("href", "")
+                url = _safe_http_result_url(r.get("href", ""))
                 title = r.get("title", "Web Source")
                 body = r.get("body", "")
 

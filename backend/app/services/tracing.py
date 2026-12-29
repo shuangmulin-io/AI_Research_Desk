@@ -13,6 +13,7 @@ import httpx
 
 from app.core.config import settings
 from app.models.schemas import RunSpan, SpanStatus
+from app.services.secrets import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
 
@@ -58,12 +59,14 @@ class RunTracer:
         default_model: str = "",
         execution_mode: str = "online",
         emit_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        is_local: bool = False,
     ):
         self.run_id = run_id
         self._usage_getter = usage_getter
         self._cost_estimator = cost_estimator
         self.default_model = default_model
         self.execution_mode = execution_mode
+        self.is_local = is_local or execution_mode == "offline"
         self._emit_callback = emit_callback
         self.run_start_perf = time.perf_counter()
         self.run_start_unix_ns = time.time_ns()
@@ -98,7 +101,10 @@ class RunTracer:
             raise
         except Exception as exc:
             status = "error"
-            error_message = str(exc)[:400]
+            if type(exc).__name__ == "LLMGenerationError":
+                error_message = redact_sensitive_text(str(exc))[:240]
+            else:
+                error_message = f"Stage error ({type(exc).__name__})"
             raise
         finally:
             _current_span_var.reset(span_token)
@@ -112,7 +118,7 @@ class RunTracer:
             span_model = recorder.model
             cost_usd = (
                 self._cost_estimator(span_model or self.default_model, in_delta, out_delta)
-                if self.execution_mode == "online" and (in_delta > 0 or out_delta > 0)
+                if (not self.is_local) and (in_delta > 0 or out_delta > 0)
                 else 0.0
             )
             finished = RunSpan(
@@ -203,7 +209,12 @@ def build_otlp_payload(
             _otlp_attr("research.run_id", run_id),
             _otlp_attr("research.stage", sp.stage),
             _otlp_attr("research.execution_mode", execution_mode),
-            _otlp_attr("gen_ai.system", "google_genai" if execution_mode == "online" else "ollama"),
+            _otlp_attr(
+                "gen_ai.system",
+                "google_genai"
+                if execution_mode == "online"
+                else ("ollama" if execution_mode == "offline" else "openai"),
+            ),
             _otlp_attr("gen_ai.usage.input_tokens", sp.input_tokens),
             _otlp_attr("gen_ai.usage.output_tokens", sp.output_tokens),
             _otlp_attr("gen_ai.usage.estimated_cost_usd", sp.estimated_cost_usd),

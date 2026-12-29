@@ -3,7 +3,8 @@ import logging
 import re
 import statistics
 import zipfile
-import xml.etree.ElementTree as ET
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +21,9 @@ _DOCX_NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 _W_TAG_P = f"{{{_DOCX_NS['w']}}}p"
 _W_TAG_TBL = f"{{{_DOCX_NS['w']}}}tbl"
 MAX_PDF_PAGES = 500
+MAX_OCR_PAGES = 25
+MAX_OCR_IMAGE_PIXELS = 25_000_000
+MAX_CHUNKS_PER_DOC = 2000
 MAX_DOCX_ENTRIES = 500
 MAX_DOCX_XML_BYTES = 20 * 1024 * 1024  # 20 MB uncompressed cap
 MAX_DOCX_COMPRESSION_RATIO = 100
@@ -184,6 +188,7 @@ class DocumentIngestionService:
         chunks: List[ParsedChunk] = []
         total_words = 0
         chunk_idx = 0
+        ocr_pages_done = 0
         current_heading: Optional[str] = None
 
         if fitz is None:
@@ -193,6 +198,8 @@ class DocumentIngestionService:
         with fitz.open(file_path) as doc:
             page_limit = min(len(doc), MAX_PDF_PAGES)
             for page_num in range(page_limit):
+                if len(chunks) >= MAX_CHUNKS_PER_DOC:
+                    break
                 page = doc[page_num]
                 md_tables, table_bboxes = cls._extract_pdf_tables(page)
 
@@ -332,12 +339,18 @@ class DocumentIngestionService:
                 if (
                     page_non_ws_chars < MIN_PAGE_TEXT_CHARS_FOR_SKIP_OCR
                     and settings.enable_pdf_ocr
+                    and ocr_pages_done < MAX_OCR_PAGES
+                    and len(chunks) < MAX_CHUNKS_PER_DOC
                 ):
                     try:
                         has_images = bool(page.get_images())
+                        rect = page.rect
+                        est_pixels = (rect.width * 200.0 / 72.0) * (rect.height * 200.0 / 72.0)
                     except Exception:
                         has_images = False
-                    if has_images:
+                        est_pixels = 0.0
+                    if has_images and est_pixels <= MAX_OCR_IMAGE_PIXELS:
+                        ocr_pages_done += 1
                         ocr_text = cls._ocr_pdf_page(page)
                         if ocr_text:
                             ocr_paras = [p.strip() for p in re.split(r"\n\s*\n", ocr_text) if p.strip()]
@@ -398,7 +411,10 @@ class DocumentIngestionService:
         if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
             raise ValueError("DOCX XML contains disallowed DTD or ENTITY declaration.")
 
-        root = ET.fromstring(xml_bytes)
+        try:
+            root = ET.fromstring(xml_bytes)
+        except DefusedXmlException as exc:
+            raise ValueError(f"DOCX XML contains disallowed DTD or ENTITY declaration: {exc}") from exc
         body = root.find("./w:body", _DOCX_NS)
         if body is None:
             return [], 0

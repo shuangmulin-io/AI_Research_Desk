@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from app.core.database import AsyncSessionLocal
 from app.crews.flow import ResearchFlowOrchestrator
 from app.main import app
-from app.models.entities import CollectionEntity, WorkspaceEntity
+from app.models.entities import CollectionEntity, ResearchRunEntity, WorkspaceEntity
 from app.models.schemas import (
     CandidateClaim,
     CandidateClaimList,
@@ -105,6 +105,11 @@ async def test_memory_write_gate_and_deduplication():
         session.add(CollectionEntity(id=col_id, workspace_id=ws_id, name="Mem Col"))
         await session.commit()
 
+        session.add_all([
+            ResearchRunEntity(id="run_m1", collection_id=col_id, question="Test", status="completed"),
+            ResearchRunEntity(id="run_m2", collection_id=col_id, question="Test", status="completed"),
+        ])
+        await session.flush()
         saved_1 = await MemoryService.save_verified_claims_from_report(
             session, col_id, _make_report("run_m1", "doc_1")
         )
@@ -147,6 +152,11 @@ async def test_memory_retrieval_and_planner_injection():
         session.add(CollectionEntity(id=col_id, workspace_id=ws_id, name="Plan Mem Col"))
         await session.commit()
 
+        session.add_all([
+            ResearchRunEntity(id="run_p1", collection_id=col_id, question="Test", status="completed"),
+            ResearchRunEntity(id="run_p2", collection_id=col_id, question="Test", status="completed"),
+        ])
+        await session.flush()
         await MemoryService.save_verified_claims_from_report(
             session, col_id, _make_report("run_p1", "doc_sla")
         )
@@ -280,6 +290,8 @@ async def test_memory_auto_invalidates_on_document_delete_and_crud_endpoints():
         doc_id = up.json()["document_id"]
 
         async with AsyncSessionLocal() as session:
+            session.add(ResearchRunEntity(id="run_api_1", collection_id=col_id, question="Test", status="completed"))
+            await session.flush()
             await MemoryService.save_verified_claims_from_report(
                 session, col_id, _make_report("run_api_1", doc_id)
             )
@@ -300,6 +312,8 @@ async def test_memory_auto_invalidates_on_document_delete_and_crud_endpoints():
 
         # Test single delete + 404 + bulk clear
         async with AsyncSessionLocal() as session:
+            session.add(ResearchRunEntity(id="run_api_2", collection_id=col_id, question="Test", status="completed"))
+            await session.flush()
             await MemoryService.save_verified_claims_from_report(
                 session, col_id, _make_report("run_api_2", "other_doc")
             )
@@ -311,6 +325,8 @@ async def test_memory_auto_invalidates_on_document_delete_and_crud_endpoints():
         assert client.get(f"/api/collections/{col_id}/memories").json()["count"] == 0
 
         async with AsyncSessionLocal() as session:
+            session.add(ResearchRunEntity(id="run_api_3", collection_id=col_id, question="Test", status="completed"))
+            await session.flush()
             await MemoryService.save_verified_claims_from_report(
                 session, col_id, _make_report("run_api_3", "other_doc_2")
             )

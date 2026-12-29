@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional, Set, Tuple
 
 TERMINAL_EVENTS = frozenset({"run_completed", "run_failed", "run_cancelled"})
 MAX_QUEUE_SIZE = 512
+MAX_QUEUES = 100
 
 
 class SSEManager:
@@ -33,7 +34,18 @@ class SSEManager:
         run_id: str,
         active_run_ids: Optional[Set[str]] = None,
     ) -> asyncio.Queue[Tuple[str, str]]:
-        self.cleanup_stale(active_run_ids=active_run_ids)
+        active = active_run_ids or set()
+        self.cleanup_stale(active_run_ids=active)
+        if len(self._queues) >= MAX_QUEUES:
+            evictable = sorted(
+                (created, rid)
+                for rid, created in self._created_at.items()
+                if rid not in active
+            )
+            for _, rid in evictable:
+                if len(self._queues) < MAX_QUEUES:
+                    break
+                self.close_stream(rid)
         q: asyncio.Queue[Tuple[str, str]] = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
         self._queues[run_id] = q
         self._created_at[run_id] = time.monotonic()

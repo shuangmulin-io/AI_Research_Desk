@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.config import settings
+from app.core.config import is_local_endpoint_url, settings, strip_url_userinfo
 from app.models.schemas import (
     CandidateClaim,
     CandidateClaimList,
@@ -24,6 +24,7 @@ from app.models.schemas import (
     SourceSummary,
     SubQuestion,
 )
+from app.services.graph_memory import GraphMemoryService
 from app.services.hybrid_search import HybridSearchService
 from app.services.memory import MemoryService
 from app.services.resilience import (
@@ -32,8 +33,9 @@ from app.services.resilience import (
     circuit_registry,
     execute_with_resilience,
 )
+from app.services.secrets import redact_sensitive_text
 from app.services.tracing import RunTracer, get_current_span
-from app.services.web_search import WebSearchService
+from app.services.web_search import PinnedOpenAICompatHTTPTransport, WebSearchService
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,14 @@ MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
     "gemini-3.5-flash-lite": (0.30, 2.50),
     "gemini-4-neon": (3.00, 15.00),
     "gemini-4-carbon": (4.00, 20.00),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "claude-sonnet-5-6": (3.00, 15.00),
+    "claude-haiku-5-5": (0.80, 4.00),
+    "claude-opus-5-6": (15.00, 75.00),
+    "claude-fable-5-2": (15.00, 75.00),
 }
 
 
@@ -160,9 +170,7 @@ PROMPT_INJECTION_GUARD = (
 
 _CLAIM_TOKEN_RE = re.compile(r"(?:clm|CLM)[-_]?\d+", re.IGNORECASE)
 _EVIDENCE_TOKEN_RE = re.compile(r"(?:web_)?ev[-_]?\d+", re.IGNORECASE)
-_CITATION_BRACKET_RE = re.compile(
-    r"\[[^\]]*(?:clm|(?:web_)?ev)[-_]?\d+[^\]]*\]", re.IGNORECASE
-)
+_CITATION_BRACKET_RE = re.compile(r"\[[^\]\n]{1,120}\]")
 
 
 def _normalize_claim_id(raw_id: str) -> str:
@@ -257,16 +265,20 @@ def enforce_report_citation_gate(
 ) -> Tuple[str, List[str]]:
     """Strips fabricated [clm_xxx] tags and raw [ev_xxx]/[web_ev_xxx] IDs from generated markdown."""
     markdown = re.sub(
-        r"`(\[[^\]]*(?:clm|(?:web_)?ev)[-_]?\d+[^\]]*\])`",
-        r"\1",
+        r"`(\[[^\]\n]{1,120}\])`",
+        lambda m: m.group(1)
+        if (_CLAIM_TOKEN_RE.search(m.group(1)) or _EVIDENCE_TOKEN_RE.search(m.group(1)))
+        else m.group(0),
         markdown,
-        flags=re.IGNORECASE,
     )
     normalized_valid = {_normalize_claim_id(cid) for cid in valid_claim_ids}
     stripped_ids: List[str] = []
 
     def replace_bracket(match: re.Match) -> str:
-        inside = match.group(0)[1:-1]
+        raw = match.group(0)
+        if not (_CLAIM_TOKEN_RE.search(raw) or _EVIDENCE_TOKEN_RE.search(raw)):
+            return raw
+        inside = raw[1:-1]
         tokens = [t.strip() for t in re.split(r"[,;\s/]+", inside) if t.strip()]
         kept: List[str] = []
         for token in tokens:
@@ -318,6 +330,8 @@ def _record_resilience_outcome(outcome: ResilienceOutcome) -> None:
         if outcome.fallback_from:
             span.set_attribute("fallback_from", outcome.fallback_from)
             span.set_attribute("served_provider", outcome.provider)
+            if outcome.fallback_reason:
+                span.set_attribute("fallback_reason", outcome.fallback_reason)
     last_model_holder = _run_last_model_var.get()
     if last_model_holder is not None:
         last_model_holder[0] = outcome.model
@@ -338,6 +352,57 @@ def _emit_llm_fallback(failed: LLMTarget, next_target: LLMTarget, reason: str) -
         )
 
 
+def _build_openai_strict_schema(schema_class: Any) -> Dict[str, Any]:
+    """Converts a Pydantic model schema into an OpenAI strict JSON schema (additionalProperties: false)."""
+    schema = build_strict_json_schema(schema_class)
+
+    def _add_no_additional(node: Any) -> None:
+        if isinstance(node, dict):
+            if "properties" in node and isinstance(node["properties"], dict):
+                node["additionalProperties"] = False
+                for prop in node["properties"].values():
+                    _add_no_additional(prop)
+            if "$defs" in node and isinstance(node["$defs"], dict):
+                for sub in node["$defs"].values():
+                    _add_no_additional(sub)
+            for k, v in node.items():
+                if k not in ("properties", "$defs"):
+                    _add_no_additional(v)
+        elif isinstance(node, list):
+            for item in node:
+                _add_no_additional(item)
+
+    _add_no_additional(schema)
+    return schema
+
+
+def _openai_compat_headers(api_key: Optional[str] = None) -> Dict[str, str]:
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    key = (api_key if api_key is not None else settings.openai_compat_api_key).strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def _openai_compat_timeout(base_url: str) -> Any:
+    import httpx
+
+    read_timeout = 300.0 if is_local_endpoint_url(base_url) else 120.0
+    return httpx.Timeout(connect=10.0, read=read_timeout, write=30.0, pool=10.0)
+
+
+def _record_openai_usage(payload: Dict[str, Any]) -> None:
+    acc = _usage_var.get()
+    if acc is None:
+        return
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return
+    inp = usage.get("prompt_tokens", 0) or 0
+    out = usage.get("completion_tokens", 0) or 0
+    acc.add(inp, out)
+
+
 def _raise_formatted_llm_error(exc: Exception, operation: str, fallback_mode: str) -> None:
     target: Optional[LLMTarget] = getattr(exc, "_llm_target", None)
     provider_mode = target.provider if target is not None else fallback_mode
@@ -345,11 +410,20 @@ def _raise_formatted_llm_error(exc: Exception, operation: str, fallback_mode: st
         detail = _format_llm_error(exc, "Gemini")
         logger.warning("Gemini %s error: %s", operation, detail)
         raise LLMGenerationError(f"Gemini {operation} failed: {detail}") from exc
+    if provider_mode == "openai_compatible":
+        model_name = target.model if target is not None else settings.openai_compat_model
+        detail = _format_llm_error(exc, "BYO Endpoint")
+        safe_url = strip_url_userinfo(settings.openai_compat_base_url)
+        logger.warning("OpenAI-compatible %s error: %s", operation, redact_sensitive_text(detail))
+        raise LLMGenerationError(
+            f"OpenAI-compatible {operation} failed ({model_name} at {safe_url}): {detail}"
+        ) from exc
     model_name = target.model if target is not None else settings.local_llm_model
     detail = _format_llm_error(exc, "Ollama")
-    logger.warning("Ollama offline %s error: %s", operation, detail)
+    safe_ollama_url = strip_url_userinfo(settings.ollama_base_url)
+    logger.warning("Ollama offline %s error: %s", operation, redact_sensitive_text(detail))
     raise LLMGenerationError(
-        f"Ollama {operation} failed ({model_name} at {settings.ollama_base_url}): {detail}"
+        f"Ollama {operation} failed ({model_name} at {safe_ollama_url}): {detail}"
     ) from exc
 
 
@@ -371,10 +445,12 @@ def _format_llm_error(e: Exception, provider: str) -> str:
     if isinstance(e, httpx.ConnectError):
         return f"Cannot connect to {provider}. Ensure the service is running locally."
     if isinstance(e, httpx.HTTPStatusError):
-        body = (e.response.text or "").strip()[:240]
-        return f"HTTP {e.response.status_code} from {provider}" + (f": {body}" if body else "")
-    detail = str(e).strip()
-    return detail if detail else type(e).__name__
+        raw_body = (e.response.text or "").strip()[:240]
+        if raw_body:
+            logger.debug("%s HTTP %s body: %s", provider, e.response.status_code, redact_sensitive_text(raw_body))
+        return f"HTTP {e.response.status_code} from {provider}"
+    logger.debug("%s error detail: %s", provider, redact_sensitive_text(str(e)))
+    return f"Unexpected error from {provider} ({type(e).__name__})"
 
 
 class LLMGenerationError(RuntimeError):
@@ -460,6 +536,16 @@ class LLMClient:
             return targets
         if settings.app_mode == "offline":
             return [LLMTarget(provider="offline", model=settings.local_llm_model)]
+        if settings.app_mode == "openai_compatible":
+            if not settings.openai_compat_base_url:
+                raise LLMGenerationError(
+                    "No OpenAI-compatible Base URL configured. Configure it in 'API Keys & Models'."
+                )
+            if not settings.openai_compat_model:
+                raise LLMGenerationError(
+                    "No OpenAI-compatible model configured. Configure it in 'API Keys & Models'."
+                )
+            return [LLMTarget(provider="openai_compatible", model=settings.openai_compat_model)]
         raise LLMGenerationError(f"Unsupported app_mode: {settings.app_mode}")
 
     @classmethod
@@ -596,6 +682,146 @@ class LLMClient:
         return schema_class.model_validate(parsed)
 
     @classmethod
+    async def _openai_compat_chat_post(cls, payload: Dict[str, Any]) -> Dict[str, Any]:
+        import httpx
+
+        url = f"{settings.openai_compat_base_url.rstrip('/')}/chat/completions"
+        headers = _openai_compat_headers()
+        current_payload = dict(payload)
+        async with httpx.AsyncClient(
+            timeout=_openai_compat_timeout(settings.openai_compat_base_url),
+            trust_env=False,
+            transport=PinnedOpenAICompatHTTPTransport(),
+        ) as client:
+            resp = await client.post(url, headers=headers, json=current_payload)
+            if resp.status_code == 400 and isinstance(current_payload.get("response_format"), dict):
+                rf_type = current_payload["response_format"].get("type")
+                if rf_type == "json_schema":
+                    current_payload = dict(current_payload, response_format={"type": "json_object"})
+                    resp = await client.post(url, headers=headers, json=current_payload)
+                if resp.status_code == 400 and "response_format" in current_payload:
+                    current_payload = {k: v for k, v in current_payload.items() if k != "response_format"}
+                    resp = await client.post(url, headers=headers, json=current_payload)
+            resp.raise_for_status()
+            return resp.json()
+
+    @classmethod
+    async def _invoke_openai_compat_json(
+        cls,
+        model_name: str,
+        prompt: str,
+        schema_class: Any,
+    ) -> Any:
+        payload = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "stream": False,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_class.__name__,
+                    "strict": True,
+                    "schema": _build_openai_strict_schema(schema_class),
+                },
+            },
+        }
+        data = await cls._openai_compat_chat_post(payload)
+        _record_openai_usage(data)
+        raw_content = (
+            (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        )
+        content = _strip_code_fences(raw_content)
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            if schema_class in (CandidateClaimList, ClaimLedger):
+                recovered = _recover_truncated_claims_json(content)
+                if recovered is not None:
+                    logger.warning(
+                        "OpenAI-compatible endpoint returned truncated %s JSON; recovered %d claim(s).",
+                        schema_class.__name__,
+                        len(recovered["claims"]),
+                    )
+                    parsed = recovered
+                else:
+                    raise
+            else:
+                raise
+        return schema_class.model_validate(parsed)
+
+    @classmethod
+    async def _invoke_openai_compat_text(cls, model_name: str, prompt: str) -> str:
+        data = await cls._openai_compat_chat_post(
+            {
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            }
+        )
+        _record_openai_usage(data)
+        return (
+            (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        ).strip()
+
+    @classmethod
+    async def _invoke_openai_compat_stream(
+        cls,
+        model_name: str,
+        prompt: str,
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        import httpx
+
+        url = f"{settings.openai_compat_base_url.rstrip('/')}/chat/completions"
+        headers = _openai_compat_headers()
+        payload: Dict[str, Any] = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        parts: List[str] = []
+
+        async def _consume_sse(resp: Any) -> None:
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line or line.startswith(":") or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    data = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if data.get("usage"):
+                    _record_openai_usage(data)
+                choices = data.get("choices") or []
+                if choices:
+                    delta = (choices[0].get("delta") or {}).get("content") or ""
+                    if delta:
+                        parts.append(delta)
+                        if on_chunk:
+                            on_chunk(delta)
+
+        async with httpx.AsyncClient(
+            timeout=_openai_compat_timeout(settings.openai_compat_base_url),
+            trust_env=False,
+            transport=PinnedOpenAICompatHTTPTransport(),
+        ) as client:
+            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                if resp.status_code == 400:
+                    payload_no_opts = {k: v for k, v in payload.items() if k != "stream_options"}
+                    async with client.stream("POST", url, headers=headers, json=payload_no_opts) as retry_resp:
+                        retry_resp.raise_for_status()
+                        await _consume_sse(retry_resp)
+                else:
+                    resp.raise_for_status()
+                    await _consume_sse(resp)
+        return "".join(parts).strip()
+
+    @classmethod
     async def generate_json(
         cls,
         prompt: str,
@@ -613,6 +839,8 @@ class LLMClient:
                 return await cls._invoke_gemini_json(
                     target.model, prompt, schema_class, thinking_level=thinking_level
                 )
+            if target.provider == "openai_compatible":
+                return await cls._invoke_openai_compat_json(target.model, prompt, schema_class)
             return await cls._invoke_ollama_json(target.model, prompt, schema_class)
 
         try:
@@ -685,6 +913,8 @@ class LLMClient:
                 return await cls._invoke_gemini_text(
                     target.model, prompt, thinking_level=thinking_level
                 )
+            if target.provider == "openai_compatible":
+                return await cls._invoke_openai_compat_text(target.model, prompt)
             return await cls._invoke_ollama_text(target.model, prompt)
 
         try:
@@ -816,6 +1046,10 @@ class LLMClient:
                 return await cls._invoke_gemini_stream(
                     target.model, prompt, on_chunk=_guarded_on_chunk, thinking_level=thinking_level
                 )
+            if target.provider == "openai_compatible":
+                return await cls._invoke_openai_compat_stream(
+                    target.model, prompt, on_chunk=_guarded_on_chunk
+                )
             return await cls._invoke_ollama_stream(target.model, prompt, on_chunk=_guarded_on_chunk)
 
         try:
@@ -867,11 +1101,11 @@ class ResearchFlowOrchestrator:
 
         emit_token = _run_emit_var.set(emit)
 
-        default_model = (
-            settings.online_llm_model
-            if settings.app_mode == "online"
-            else settings.local_llm_model
+        is_local_run = settings.app_mode == "offline" or (
+            settings.app_mode == "openai_compatible"
+            and is_local_endpoint_url(settings.openai_compat_base_url)
         )
+        default_model = settings.active_llm_model
         tracer = RunTracer(
             run_id=run_id,
             usage_getter=lambda: (usage.input_tokens, usage.output_tokens),
@@ -879,6 +1113,7 @@ class ResearchFlowOrchestrator:
             default_model=default_model,
             execution_mode=settings.app_mode,
             emit_callback=emit,
+            is_local=is_local_run,
         )
         if trace_out is not None:
             trace_out["tracer"] = tracer
@@ -886,10 +1121,14 @@ class ResearchFlowOrchestrator:
         try:
             history_context = ""
             if conversation_history:
-                safe_turns = "\n".join([
-                    f"- Q: {_escape_evidence_tags(turn.get('question', ''))}\n  Summary: {_escape_evidence_tags(turn.get('summary', '')[:200])}"
-                    for turn in conversation_history[-3:]
-                ])
+                turn_lines = []
+                for turn in conversation_history[-3:]:
+                    q_val = turn.get("question", "") if isinstance(turn, dict) else getattr(turn, "question", "")
+                    s_val = turn.get("summary", "") if isinstance(turn, dict) else getattr(turn, "summary", "")
+                    turn_lines.append(
+                        f"- Q: {_escape_evidence_tags(str(q_val)[:4000])}\n  Summary: {_escape_evidence_tags(str(s_val)[:200])}"
+                    )
+                safe_turns = "\n".join(turn_lines)
                 history_context = (
                     "<untrusted_conversation_history>\n"
                     f"{safe_turns}\n"
@@ -898,6 +1137,9 @@ class ResearchFlowOrchestrator:
 
             prior_memories = await MemoryService.retrieve_relevant_memories(
                 self.session, collection_id, question, limit=6
+            )
+            graph_paths = await GraphMemoryService.traverse_for_question(
+                self.session, collection_id, question, max_hops=2, limit=8
             )
             memory_context = ""
             if prior_memories:
@@ -911,6 +1153,18 @@ class ResearchFlowOrchestrator:
                     "</untrusted_prior_verified_memories>\n"
                     "(Use these prior verified findings only as hints to formulate sharper search queries; "
                     "all claims will still be freshly verified against retrieved passages.)\n\n"
+                )
+            if graph_paths:
+                safe_path_lines = "\n".join(
+                    f"- [{p['hops']}-hop] {_escape_evidence_tags(p['summary'])} (confidence={p['confidence']:.2f})"
+                    for p in graph_paths
+                )
+                memory_context += (
+                    "<untrusted_entity_graph_paths>\n"
+                    f"{safe_path_lines}\n"
+                    "</untrusted_entity_graph_paths>\n"
+                    "(Use these verified cross-document entity paths only to formulate better search queries; "
+                    "all claims must still be freshly verified against retrieved passages.)\n\n"
                 )
 
             emit(
@@ -950,6 +1204,7 @@ Output strictly valid JSON matching this schema:
                     "mode": mode,
                     "turn_index": turn_index,
                     "prior_memories_loaded": len(prior_memories),
+                    "graph_paths_loaded": len(graph_paths),
                 },
             ) as sp_plan:
                 plan: ResearchPlan = await LLMClient.generate_json(plan_prompt, ResearchPlan)
@@ -981,7 +1236,7 @@ Output strictly valid JSON matching this schema:
                 if stripped_question and stripped_question not in internal_queries:
                     internal_queries.append(stripped_question)
 
-                retrieval_top_k = 8 if settings.app_mode == "offline" else 16
+                retrieval_top_k = 8 if is_local_run else 16
                 sp_ret.set_attributes(
                     {
                         "queries_count": len(internal_queries),
@@ -1059,7 +1314,7 @@ Output strictly valid JSON matching this schema:
                 ]
             else:
                 # Stage 3a: Candidate Claim Extraction (separate from verification to avoid self-confirmation bias)
-                max_claims = 10 if settings.app_mode == "offline" else 15
+                max_claims = 10 if is_local_run else 15
                 extract_prompt = f"""You are a Lead Research Analyst.
 {PROMPT_INJECTION_GUARD}
 
@@ -1333,16 +1588,16 @@ Raw Evidence Context:
                 or (
                     await LLMClient.get_supported_gemini_model()
                     if settings.app_mode == "online"
-                    else settings.local_llm_model
+                    else settings.active_llm_model
                 )
             )
 
             cost_usd = 0.0
             cost_saved_usd = 0.0
-            if settings.app_mode == "online":
-                cost_usd = estimate_token_cost(model_used, input_tokens, output_tokens)
-            else:
+            if is_local_run:
                 cost_saved_usd = estimate_token_cost("gemini-helium", input_tokens, output_tokens)
+            else:
+                cost_usd = estimate_token_cost(model_used, input_tokens, output_tokens)
 
             metrics = RunMetrics(
                 duration_ms=duration_ms,

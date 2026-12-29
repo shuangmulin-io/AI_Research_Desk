@@ -48,7 +48,7 @@ class CircuitOpenError(RuntimeError):
 
 @dataclass(frozen=True)
 class LLMTarget:
-    provider: Literal["online", "offline"]
+    provider: Literal["online", "offline", "openai_compatible"]
     model: str
 
     @property
@@ -63,6 +63,20 @@ class ResilienceOutcome:
     model: str
     retries: int
     fallback_from: Optional[str] = None
+    fallback_reason: Optional[str] = None
+
+
+def _summarize_fallback_reason(exc: Exception) -> str:
+    msg = str(exc or "").lower()
+    if "429" in msg or "resource_exhausted" in msg or "rate limit" in msg or "quota" in msg:
+        return "it hit a temporary rate limit"
+    if any(tok in msg for tok in ("503", "500", "502", "504", "unavailable", "overloaded")):
+        return "it was temporarily busy or unavailable"
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or "timeout" in msg or "deadline_exceeded" in msg:
+        return "it took too long to respond"
+    if _is_model_unavailable_error(exc):
+        return "it was unavailable on the provider"
+    return "it ran into a temporary error"
 
 
 def extract_retry_after_seconds(exc: Exception) -> Optional[float]:
@@ -227,6 +241,7 @@ async def execute_with_resilience(
     active_registry = registry if registry is not None else circuit_registry
     primary = targets[0]
     total_retries = 0
+    fallback_reason: Optional[str] = None
     last_exc: Optional[Exception] = None
     last_target: LLMTarget = primary
 
@@ -235,6 +250,8 @@ async def execute_with_resilience(
         if not breaker.allow_request(cooldown_seconds):
             last_exc = CircuitOpenError(f"Circuit breaker open for {target.key}")
             last_target = target
+            if fallback_reason is None:
+                fallback_reason = "it was temporarily paused after repeated errors"
             logger.warning("Skipping %s because circuit breaker is open.", target.key)
             if idx + 1 < len(targets) and on_fallback is not None:
                 on_fallback(target, targets[idx + 1], "circuit breaker open")
@@ -250,6 +267,7 @@ async def execute_with_resilience(
                     model=target.model,
                     retries=total_retries,
                     fallback_from=primary.model if target.key != primary.key else None,
+                    fallback_reason=fallback_reason if target.key != primary.key else None,
                 )
             except asyncio.CancelledError:
                 raise
@@ -268,6 +286,8 @@ async def execute_with_resilience(
 
                 if not retryable:
                     if _is_model_unavailable_error(exc) and idx + 1 < len(targets):
+                        if fallback_reason is None:
+                            fallback_reason = _summarize_fallback_reason(exc)
                         if on_fallback is not None:
                             on_fallback(target, targets[idx + 1], str(exc))
                         break
@@ -296,8 +316,11 @@ async def execute_with_resilience(
                         await sleep_fn(delay)
                     continue
 
-                if idx + 1 < len(targets) and on_fallback is not None:
-                    on_fallback(target, targets[idx + 1], str(exc))
+                if idx + 1 < len(targets):
+                    if fallback_reason is None:
+                        fallback_reason = _summarize_fallback_reason(exc)
+                    if on_fallback is not None:
+                        on_fallback(target, targets[idx + 1], str(exc))
                 break
 
     assert last_exc is not None

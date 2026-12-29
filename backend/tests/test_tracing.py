@@ -98,7 +98,7 @@ async def test_run_tracer_captures_error_and_cancelled_spans():
             raise asyncio.CancelledError()
 
     assert [s.status for s in tracer.spans] == ["ok", "error", "cancelled"]
-    assert tracer.spans[1].error_message == "boom"
+    assert tracer.spans[1].error_message == "Stage error (RuntimeError)"
     assert tracer.spans[2].error_message == "Cancelled by user"
     assert all(s.estimated_cost_usd == 0.0 for s in tracer.spans)
 

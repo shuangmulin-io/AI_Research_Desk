@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import { X, CheckCircle, AlertCircle, ArrowRight } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 
@@ -19,6 +19,8 @@ export const ComparisonModal: React.FC<Props> = ({
   multiCrewText,
   question,
 }) => {
+  const backdropMouseDownRef = useRef(false);
+
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -35,8 +37,14 @@ export const ComparisonModal: React.FC<Props> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Benchmark Comparison"
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-6 overflow-y-auto"
     >
@@ -47,7 +55,7 @@ export const ComparisonModal: React.FC<Props> = ({
             <h2 className="text-lg font-bold text-white flex items-center gap-2">
               <span>Benchmark Comparison: Single-Agent vs Multi-Crew RAG</span>
             </h2>
-            <p className="text-xs text-slate-400 mt-0.5">Question: "{question}"</p>
+            <p className="text-xs text-slate-400 mt-0.5">Question: &ldquo;{question}&rdquo;</p>
           </div>
           <button
             onClick={onClose}

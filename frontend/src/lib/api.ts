@@ -12,16 +12,20 @@ export interface Collection {
   workspace_id: string;
   name: string;
   description: string;
+  version?: number;
 }
+
+export type AppMode = "online" | "offline" | "openai_compatible";
 
 export type ResearchMode = "brief" | "detailed" | "comparison" | "answer_only";
 
 export interface ProviderStatus {
-  mode: "online" | "offline";
+  mode: AppMode;
   ready: boolean;
   status:
     | "ready"
     | "missing_key"
+    | "missing_config"
     | "invalid_key"
     | "model_unavailable"
     | "unreachable"
@@ -43,7 +47,7 @@ export interface SavedRunSummary {
 export interface EmbeddingStatus {
   collection_id: string;
   total_chunks: number;
-  active_mode: "online" | "offline";
+  active_mode: AppMode;
   active_embedding_model: string;
   active_embedding_dim: number;
   indexed_models: Record<string, number>;
@@ -70,6 +74,48 @@ export interface DocumentItem {
   word_count: number;
   chunk_count: number;
   created_at: string;
+}
+
+export interface DocumentPreviewBlock {
+  block_id: string;
+  heading: string;
+  locator: string;
+  content_type: "text" | "table" | "ocr_text";
+  ocr: boolean;
+  text: string;
+  chunk_indices: number[];
+}
+
+export interface DocumentPreviewSection {
+  index: number;
+  label: string;
+  page: number | null;
+  heading: string;
+  blocks: DocumentPreviewBlock[];
+}
+
+export interface DocumentTocItem {
+  index: number;
+  label: string;
+  page: number | null;
+  heading: string;
+  block_count: number;
+}
+
+export interface DocumentPreview {
+  document_id: string;
+  collection_id: string;
+  filename: string;
+  mime_type: string;
+  source_url: string;
+  word_count: number;
+  chunk_count: number;
+  total_sections: number;
+  section_offset: number;
+  section_limit: number;
+  matched_section_index: number | null;
+  toc: DocumentTocItem[];
+  sections: DocumentPreviewSection[];
 }
 
 
@@ -121,7 +167,7 @@ export interface RunMetrics {
   estimated_cost_usd: number;
   estimated_cost_saved_usd: number;
   model_used: string;
-  execution_mode: "online" | "offline";
+  execution_mode: AppMode;
 }
 
 export interface SourceSummary {
@@ -149,6 +195,38 @@ export interface FinalReport {
   turn_index?: number;
   suggested_follow_ups?: string[];
   spans?: RunSpan[];
+  cached?: boolean;
+  cache_collection_version?: number | null;
+}
+
+export interface BatchFileStatus {
+  index: number;
+  filename: string;
+  status: "queued" | "parsing" | "embedding" | "completed" | "duplicate" | "failed";
+  document_id?: string | null;
+  chunk_count?: number;
+  word_count?: number;
+  error?: string | null;
+}
+
+export interface BatchUploadJob {
+  batch_id: string;
+  collection_id: string;
+  status: "running" | "completed";
+  total_files: number;
+  completed_files: number;
+  succeeded: number;
+  duplicates: number;
+  failed: number;
+  collection_version?: number | null;
+  files: BatchFileStatus[];
+}
+
+export interface CacheStats {
+  collection_id: string;
+  collection_version: number;
+  cached_entries: number;
+  total_hits: number;
 }
 
 
@@ -206,26 +284,55 @@ export const api = {
   },
 
   async getSettings(): Promise<{
-    app_mode: "online" | "offline";
+    app_mode: AppMode;
     has_gemini_key: boolean;
     has_tavily_key: boolean;
     local_llm_model: string;
     online_llm_model: string;
+    openai_compat_base_url: string;
+    has_openai_compat_key: boolean;
+    openai_compat_model: string;
+    openai_compat_embedding_model: string;
   }> {
     return fetchJson(`${API_BASE_URL}/settings?_t=${Date.now()}`, { cache: "no-store" });
   },
 
   async updateSettings(settings: {
-    app_mode?: "online" | "offline";
+    app_mode?: AppMode;
     gemini_api_key?: string;
     tavily_api_key?: string;
+    clear_gemini_key?: boolean;
+    clear_tavily_key?: boolean;
     local_llm_model?: string;
     online_llm_model?: string;
+    openai_compat_base_url?: string;
+    openai_compat_api_key?: string;
+    clear_openai_compat_key?: boolean;
+    openai_compat_model?: string;
+    openai_compat_embedding_model?: string;
   }): Promise<any> {
     return fetchJson(`${API_BASE_URL}/settings`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(settings),
+    });
+  },
+
+  async verifyOpenAICompat(params: {
+    base_url?: string;
+    api_key?: string;
+    model?: string;
+  }): Promise<{
+    valid: boolean;
+    message?: string;
+    error?: string;
+    available_models?: string[];
+    model_found?: boolean | null;
+  }> {
+    return fetchJson(`${API_BASE_URL}/settings/verify-openai-compat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
     });
   },
 
@@ -270,6 +377,36 @@ export const api = {
     return res.json();
   },
 
+  async uploadDocumentsBatch(collectionId: string, files: File[]): Promise<BatchUploadJob> {
+    const formData = new FormData();
+    files.forEach((f) => formData.append("files", f));
+    return fetchJson<BatchUploadJob>(
+      `${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/upload-batch`,
+      { method: "POST", body: formData }
+    );
+  },
+
+  async getBatchUploadStatus(batchId: string): Promise<BatchUploadJob> {
+    return fetchJson<BatchUploadJob>(
+      `${API_BASE_URL}/uploads/batches/${encodeURIComponent(batchId)}?_t=${Date.now()}`,
+      { cache: "no-store" }
+    );
+  },
+
+  async getCollectionCacheStats(collectionId: string): Promise<CacheStats> {
+    return fetchJson<CacheStats>(
+      `${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/cache/stats?_t=${Date.now()}`,
+      { cache: "no-store" }
+    );
+  },
+
+  async clearCollectionCache(collectionId: string): Promise<{ status: string; deleted_entries: number }> {
+    return fetchJson(
+      `${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/cache`,
+      { method: "DELETE" }
+    );
+  },
+
   async getDocuments(collectionId: string): Promise<DocumentItem[]> {
     return fetchJson(`${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/documents?_t=${Date.now()}`, { cache: "no-store" });
   },
@@ -298,6 +435,21 @@ export const api = {
     });
   },
 
+  async getDocumentPreview(
+    documentId: string,
+    opts?: { locator?: string; sectionOffset?: number; sectionLimit?: number }
+  ): Promise<DocumentPreview> {
+    const params = new URLSearchParams();
+    if (opts?.locator) params.set("locator", opts.locator);
+    if (typeof opts?.sectionOffset === "number") params.set("section_offset", String(opts.sectionOffset));
+    if (typeof opts?.sectionLimit === "number") params.set("section_limit", String(opts.sectionLimit));
+    params.set("_t", String(Date.now()));
+    return fetchJson<DocumentPreview>(
+      `${API_BASE_URL}/documents/${encodeURIComponent(documentId)}/preview?${params.toString()}`,
+      { cache: "no-store" }
+    );
+  },
+
   async deleteDocument(documentId: string): Promise<{ status: string; deleted_document_id: string }> {
     return fetchJson(`${API_BASE_URL}/documents/${encodeURIComponent(documentId)}`, {
       method: "DELETE",
@@ -312,7 +464,8 @@ export const api = {
     compare_with_single_agent?: boolean;
     follow_up_previous_run_id?: string;
     conversation_history?: Array<{ question: string; summary: string }>;
-  }): Promise<{ run_id: string }> {
+    bypass_cache?: boolean;
+  }): Promise<{ run_id: string; status?: string; cached?: boolean }> {
     return fetchJson(`${API_BASE_URL}/research/run`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

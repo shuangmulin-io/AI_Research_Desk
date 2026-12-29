@@ -32,7 +32,7 @@ def test_fresh_db_upgrades_to_head(tmp_path: Path):
     db_path = tmp_path / "fresh.db"
     run_migrations(_async_url(db_path))
 
-    assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
+    assert _current_revision(db_path) == "0006_add_memory_edges"
 
     eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
     try:
@@ -48,16 +48,32 @@ def test_fresh_db_upgrades_to_head(tmp_path: Path):
                 "research_runs",
                 "run_spans",
                 "collection_memories",
+                "query_cache",
+                "memory_edges",
             }.issubset(tables)
+            col_cols = {c["name"] for c in insp.get_columns("collections")}
+            assert "version" in col_cols
             chunk_cols = {c["name"] for c in insp.get_columns("chunks")}
             assert {"embedding_blob", "embedding_model", "embedding_dim"}.issubset(chunk_cols)
             chunk_indexes = {idx["name"] for idx in insp.get_indexes("chunks")}
             span_indexes = {idx["name"] for idx in insp.get_indexes("run_spans")}
             mem_indexes = {idx["name"] for idx in insp.get_indexes("collection_memories")}
+            cache_indexes = {idx["name"] for idx in insp.get_indexes("query_cache")}
+            edge_indexes = {idx["name"] for idx in insp.get_indexes("memory_edges")}
             assert "ix_chunks_collection_id" in chunk_indexes
             assert "ix_run_spans_run_id" in span_indexes
             assert "ix_collection_memories_collection_id" in mem_indexes
             assert "ix_collection_memories_fact_hash" in mem_indexes
+            assert "ix_query_cache_collection_id" in cache_indexes
+            assert "ix_query_cache_cache_key" in cache_indexes
+            assert {
+                "ix_memory_edges_collection_id",
+                "ix_memory_edges_memory_id",
+                "ix_memory_edges_document_id",
+                "ix_memory_edges_subject_norm",
+                "ix_memory_edges_object_norm",
+                "ix_memory_edges_edge_hash",
+            }.issubset(edge_indexes)
     finally:
         eng.dispose()
 
@@ -91,13 +107,17 @@ def test_legacy_v1_db_auto_stamps_and_upgrades_preserving_data(tmp_path: Path):
         eng.dispose()
 
     run_migrations(_async_url(db_path))
-    assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
+    assert _current_revision(db_path) == "0006_add_memory_edges"
 
     eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
     try:
         with eng.connect() as conn:
             assert "run_spans" in inspect(conn).get_table_names()
             assert "collection_memories" in inspect(conn).get_table_names()
+            assert "query_cache" in inspect(conn).get_table_names()
+            assert "memory_edges" in inspect(conn).get_table_names()
+            col_cols = {c["name"] for c in inspect(conn).get_columns("collections")}
+            assert "version" in col_cols
             chunk_cols = {c["name"] for c in inspect(conn).get_columns("chunks")}
             assert "embedding_blob" in chunk_cols
             ws_name = conn.execute(
@@ -143,7 +163,7 @@ def test_legacy_post_rank3_db_auto_stamps_preserving_spans(tmp_path: Path):
         eng.dispose()
 
     run_migrations(_async_url(db_path))
-    assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
+    assert _current_revision(db_path) == "0006_add_memory_edges"
 
     eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
     try:
@@ -161,7 +181,27 @@ def test_downgrade_and_reupgrade_roundtrip(tmp_path: Path):
     cfg = build_alembic_config(_async_url(db_path))
 
     command.upgrade(cfg, "head")
+    assert _current_revision(db_path) == "0006_add_memory_edges"
+
+    command.downgrade(cfg, "0005_add_collection_version_and_query_cache")
+    assert _current_revision(db_path) == "0005_add_collection_version_and_query_cache"
+    eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
+    try:
+        with eng.connect() as conn:
+            assert "memory_edges" not in inspect(conn).get_table_names()
+    finally:
+        eng.dispose()
+
+    command.downgrade(cfg, "0004_add_binary_chunk_embeddings")
     assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
+    eng = create_engine(_sync_url(db_path), poolclass=pool.NullPool)
+    try:
+        with eng.connect() as conn:
+            assert "query_cache" not in inspect(conn).get_table_names()
+            col_cols = {c["name"] for c in inspect(conn).get_columns("collections")}
+            assert "version" not in col_cols
+    finally:
+        eng.dispose()
 
     command.downgrade(cfg, "0003_add_collection_memories")
     assert _current_revision(db_path) == "0003_add_collection_memories"
@@ -206,7 +246,7 @@ def test_downgrade_and_reupgrade_roundtrip(tmp_path: Path):
         eng.dispose()
 
     command.upgrade(cfg, "head")
-    assert _current_revision(db_path) == "0004_add_binary_chunk_embeddings"
+    assert _current_revision(db_path) == "0006_add_memory_edges"
 
 
 def test_no_schema_drift_between_models_and_migrations(tmp_path: Path):

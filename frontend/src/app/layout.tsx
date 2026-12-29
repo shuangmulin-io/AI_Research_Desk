@@ -1,6 +1,21 @@
 import type { Metadata } from "next";
+import localFont from "next/font/local";
 import "./globals.css";
-import { Sparkles, ShieldCheck, Database, Layers } from "lucide-react";
+import { ShieldCheck, Layers } from "lucide-react";
+
+const plusJakartaSans = localFont({
+  src: "./fonts/PlusJakartaSans-Variable.woff2",
+  variable: "--font-sans",
+  weight: "200 800",
+  display: "swap",
+});
+
+const jetbrainsMono = localFont({
+  src: "./fonts/JetBrainsMono-Variable.woff2",
+  variable: "--font-mono",
+  weight: "100 800",
+  display: "swap",
+});
 
 export const metadata: Metadata = {
   title: "AI Research Desk | Evidence-First Multi-Agent RAG",
@@ -13,15 +28,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en">
+    <html lang="en" className={`${plusJakartaSans.variable} ${jetbrainsMono.variable}`}>
       <head>
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `if('serviceWorker' in navigator){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){r.unregister();});});}if('caches' in window){caches.keys().then(function(ks){ks.forEach(function(k){caches.delete(k);});});}`,
-          }}
-        />
+        <script src="/sw-cleanup.js" defer />
       </head>
-      <body className="bg-[#0b0f19] text-slate-100 min-h-screen flex flex-col">
+      <body className="font-sans bg-[#0b0f19] text-slate-100 min-h-screen flex flex-col">
         {/* Top Navbar */}
         <header className="border-b border-slate-800/80 bg-[#0f172a]/70 backdrop-blur-xl sticky top-0 z-40">
           <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between">

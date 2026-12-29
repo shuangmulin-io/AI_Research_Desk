@@ -6,10 +6,11 @@ import { CheckCircle2, AlertTriangle, XCircle, HelpCircle } from "lucide-react";
 
 interface Props {
   claim: ClaimItem;
+  isActive?: boolean;
   onClick?: () => void;
 }
 
-export const ClaimPill: React.FC<Props> = ({ claim, onClick }) => {
+export const ClaimPill: React.FC<Props> = ({ claim, isActive = false, onClick }) => {
   const getStatusConfig = () => {
     switch (claim.support_status) {
       case "supported":
@@ -44,7 +45,9 @@ export const ClaimPill: React.FC<Props> = ({ claim, onClick }) => {
   return (
     <button
       onClick={onClick}
-      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-all cursor-pointer ${config.bg}`}
+      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-all cursor-pointer ${config.bg} ${
+        isActive ? "ring-2 ring-white/80 ring-offset-1 ring-offset-slate-950 brightness-110 shadow-md" : ""
+      }`}
       title={`Click to inspect evidence for ${claim.claim_id}: ${claim.verification_notes || claim.text}`}
     >
       {config.icon}

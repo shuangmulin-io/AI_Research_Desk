@@ -9,10 +9,11 @@ import { ShieldCheck, BookOpen } from "lucide-react";
 interface Props {
   markdown: string;
   claims: ClaimItem[];
+  activeClaimId?: string | null;
   onSelectClaim: (claim: ClaimItem) => void;
 }
 
-export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim }) => {
+export const ReportViewer: React.FC<Props> = ({ markdown, claims, activeClaimId = null, onSelectClaim }) => {
   const claimMap = useMemo(() => {
     const map = new Map<string, ClaimItem>();
     claims.forEach((c) => {
@@ -47,17 +48,23 @@ export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim 
       verification_notes: "Referenced citation in research brief."
     } as ClaimItem;
 
+    const normalizedActive = activeClaimId ? activeClaimId.toLowerCase().replace(/-/g, "_") : null;
+    const isActive = Boolean(normalizedActive && normalizedActive === normalizedId);
+
     return (
       <button
         key={key}
         type="button"
+        data-claim-id={normalizedId}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
           onSelectClaim(targetClaim);
         }}
         title={claim ? `Claim: ${claim.text} (${(claim.confidence * 100).toFixed(0)}% confidence)` : rawId}
-        className={`inline-flex items-center gap-1 mx-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold border transition-all cursor-pointer shadow-sm ${colorClass}`}
+        className={`inline-flex items-center gap-1 mx-1 my-0.5 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold border transition-all cursor-pointer shadow-sm scroll-mt-24 ${colorClass} ${
+          isActive ? "border-white/90 ring-1 ring-inset ring-white/80 brightness-125" : ""
+        }`}
       >
         <ShieldCheck className="w-3 h-3" />
         <span>{rawId}</span>
@@ -72,7 +79,7 @@ export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim 
     // Clean any residual (#claim:...) artifacts
     const cleanText = text.replace(/\(#claim:[^)]+\)/g, "");
 
-    const parts = cleanText.split(/(\[[^\]]*(?:clm|CLM)[-_]?\d+[^\]]*\]|\bev_\d+\b)/gi);
+    const parts = cleanText.split(/(\[[^\]\n]{1,120}\]|\bev_\d+\b)/gi);
 
     return parts.map((part, idx) => {
       // 1. Claim Bracket [clm_001] or [clm_001, clm_003]
@@ -208,18 +215,18 @@ export const ReportViewer: React.FC<Props> = ({ markdown, claims, onSelectClaim 
           ),
           table: ({ children }) => (
             <div className="overflow-x-auto my-6 rounded-xl border border-slate-800">
-              <table className="min-w-full divide-y divide-slate-800 bg-slate-900/60 text-xs">
+              <table className="w-full divide-y divide-slate-800 bg-slate-900/60 text-xs">
                 {children}
               </table>
             </div>
           ),
           th: ({ children }) => (
-            <th className="px-4 py-3 bg-slate-800/80 font-bold text-slate-200 text-left uppercase tracking-wider text-[11px]">
+            <th className="px-3 py-2.5 bg-slate-800/80 font-bold text-slate-200 text-left uppercase tracking-wider text-[11px] break-words">
               {processChildren(children)}
             </th>
           ),
           td: ({ children }) => (
-            <td className="px-4 py-3 text-slate-300 border-t border-slate-800/50">
+            <td className="px-3 py-2.5 text-slate-300 border-t border-slate-800/50 align-top break-words leading-relaxed">
               {processChildren(children)}
             </td>
           ),

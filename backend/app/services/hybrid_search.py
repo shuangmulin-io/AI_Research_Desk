@@ -58,7 +58,7 @@ class HybridSearchService:
         query: str,
         top_k: int = 10,
         rrf_k: int = 60,
-        min_rerank_score: float = 0.15,
+        min_rerank_score: float = 0.08,
         strategy: Literal["bm25", "vector", "hybrid", "hybrid_rerank"] = "hybrid_rerank",
     ) -> List[EvidenceItem]:
         """Backward-compatible single-query hybrid search."""
@@ -80,7 +80,7 @@ class HybridSearchService:
         queries: List[str],
         top_k: int = 10,
         rrf_k: int = 60,
-        min_rerank_score: float = 0.15,
+        min_rerank_score: float = 0.08,
         strategy: Literal["bm25", "vector", "hybrid", "hybrid_rerank"] = "hybrid_rerank",
     ) -> List[EvidenceItem]:
         """High-performance multi-query hybrid search: loads DB and builds BM25 once, then batch embeds and scores."""
@@ -103,7 +103,12 @@ class HybridSearchService:
         chunks_data = []
         corpus_tokenized = []
         for chunk, filename in rows:
-            meta = json.loads(chunk.metadata_json or "{}")
+            try:
+                meta = json.loads(chunk.metadata_json or "{}")
+                if not isinstance(meta, dict):
+                    meta = {}
+            except Exception:
+                meta = {}
             if chunk.embedding_blob:
                 vec = unpack_embedding_f32(chunk.embedding_blob)
             else:

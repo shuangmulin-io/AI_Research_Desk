@@ -2,8 +2,8 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import {
-  api, Workspace, Collection, DocumentItem, FinalReport, ClaimItem, EvidenceItem,
-  ResearchMode, SavedRunSummary, ProviderStatus, RunSpan, EmbeddingStatus, API_BASE_URL
+  api, AppMode, Workspace, Collection, DocumentItem, FinalReport, ClaimItem, EvidenceItem,
+  ResearchMode, SavedRunSummary, ProviderStatus, RunSpan, EmbeddingStatus, BatchUploadJob, API_BASE_URL
 } from "@/lib/api";
 import { ClaimPill } from "@/components/ClaimPill";
 import { ExecutionTimeline, TimelineEvent, TracePlan } from "@/components/ExecutionTimeline";
@@ -12,10 +12,11 @@ import { SettingsModal } from "@/components/SettingsModal";
 import { ResetModal } from "@/components/ResetModal";
 import { ReportViewer } from "@/components/ReportViewer";
 import { ClaimInspectorCard } from "@/components/ClaimInspectorCard";
+import { DocumentViewerModal, DocumentViewerTarget } from "@/components/DocumentViewerModal";
 
 import {
   Upload, FileText, Globe, Search, Play, Download, Sparkles,
-  Layers, CheckCircle, AlertTriangle, ArrowRight, RefreshCw, Cpu, DollarSign, Clock, HelpCircle, Shield, Key, CornerDownRight, MessageSquare, PlusCircle, Trash2, Coins, Zap, Copy, Printer, Check, History, Square, Link2, FolderPlus
+  Layers, CheckCircle, AlertTriangle, ArrowRight, RefreshCw, Cpu, DollarSign, Clock, HelpCircle, Shield, Key, CornerDownRight, MessageSquare, PlusCircle, Trash2, Coins, Zap, Copy, Printer, Check, History, Square, Link2, FolderPlus, Eye, Plug
 } from "lucide-react";
 
 const STARTER_PROMPTS: Array<{ label: string; prompt: string; mode: ResearchMode }> = [
@@ -70,6 +71,7 @@ export default function Home() {
   const [isReindexing, setIsReindexing] = useState(false);
   const [reindexNotice, setReindexNotice] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [batchUploadJob, setBatchUploadJob] = useState<BatchUploadJob | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [ingestUrlValue, setIngestUrlValue] = useState("");
   const [isIngestingUrl, setIsIngestingUrl] = useState(false);
@@ -91,15 +93,35 @@ export default function Home() {
   // Multi-Turn Thread
   const [researchThread, setResearchThread] = useState<FinalReport[]>([]);
   const [currentStage, setCurrentStage] = useState<string>("");
+  const [runStatus, setRunStatus] = useState<"idle" | "running" | "completed" | "cancelled" | "failed">("idle");
   const [timelineEvents, setTimelineEvents] = useState<TimelineEvent[]>([]);
   const [activeInspector, setActiveInspector] = useState<{
     claim: ClaimItem;
     claims: ClaimItem[];
     evidenceItems: EvidenceItem[];
   } | null>(null);
+  const [viewerTarget, setViewerTarget] = useState<DocumentViewerTarget | null>(null);
   const [comparisonReport, setComparisonReport] = useState<FinalReport | null>(null);
+
+  const handleInspectEvidence = (ev: EvidenceItem, claimId?: string) => {
+    if (ev.source_type !== "internal_upload" || !ev.source_id) return;
+    setViewerTarget({
+      documentId: ev.source_id,
+      title: ev.source_title || "Source Document",
+      locator: ev.locator,
+      passage: ev.passage,
+      claimId,
+      sourceUrl: ev.source_url,
+    });
+  };
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<AppMode | undefined>(undefined);
   const [isResetOpen, setIsResetOpen] = useState(false);
+
+  const openSettings = (tab?: AppMode) => {
+    setSettingsInitialTab(tab);
+    setIsSettingsOpen(true);
+  };
   const [healthInfo, setHealthInfo] = useState<any>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
   const [isCheckingProvider, setIsCheckingProvider] = useState(false);
@@ -111,32 +133,42 @@ export default function Home() {
 
   const bottomThreadRef = useRef<HTMLDivElement>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const batchEventSourceRef = useRef<EventSource | null>(null);
   const queryTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const providerStatusSeqRef = useRef(0);
+  const pendingModeRef = useRef<AppMode | null>(null);
+  const isModeSyncingRef = useRef(false);
 
-  // Load initial data and clean up any active SSE stream on unmount
+  // Clean up any active SSE streams on unmount
   useEffect(() => {
-    loadHealthAndWorkspaces();
     return () => {
       eventSourceRef.current?.close();
       eventSourceRef.current = null;
+      batchEventSourceRef.current?.close();
+      batchEventSourceRef.current = null;
     };
   }, []);
 
   const loadProviderStatus = async () => {
+    const checkSeq = ++providerStatusSeqRef.current;
     setIsCheckingProvider(true);
     try {
       const status = await api.getProviderStatus();
+      if (checkSeq !== providerStatusSeqRef.current) return;
       setProviderStatus(status);
     } catch {
+      if (checkSeq !== providerStatusSeqRef.current) return;
       setProviderStatus({
-        mode: (healthInfo?.app_mode ?? "online") as "online" | "offline",
+        mode: (healthInfo?.app_mode ?? "online") as AppMode,
         ready: false,
         status: "unreachable",
         model: healthInfo?.llm_model || "",
         detail: "Could not check provider status",
       });
     } finally {
-      setIsCheckingProvider(false);
+      if (checkSeq === providerStatusSeqRef.current) {
+        setIsCheckingProvider(false);
+      }
     }
   };
 
@@ -150,10 +182,12 @@ export default function Home() {
         const defaultWs = await api.createWorkspace("Default Research Workspace", "Primary research environment");
         setWorkspaces([defaultWs]);
         setSelectedWorkspace(defaultWs.id);
+        // eslint-disable-next-line react-hooks/immutability
         loadCollections(defaultWs.id);
       } else {
         setWorkspaces(wsList);
         setSelectedWorkspace(wsList[0].id);
+        // eslint-disable-next-line react-hooks/immutability
         loadCollections(wsList[0].id);
       }
     } catch (e) {
@@ -161,24 +195,77 @@ export default function Home() {
     }
   };
 
-  const handleQuickModeToggle = async (newMode: "online" | "offline") => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadHealthAndWorkspaces();
+    }, 0);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const refreshRuntimeState = async (collectionId?: string) => {
+    try {
+      const health = await api.getHealth();
+      setHealthInfo(health);
+      await loadProviderStatus();
+      if (collectionId) {
+        await loadEmbeddingStatus(collectionId);
+      }
+    } catch {
+      // Non-fatal background refresh
+    }
+  };
+
+  const handleQuickModeToggle = async (newMode: AppMode) => {
+    setUploadError(null);
+    providerStatusSeqRef.current += 1;
+    setProviderStatus(null);
+    setIsCheckingProvider(true);
     setHealthInfo((prev: any) => ({
       ...prev,
       app_mode: newMode,
-      llm_model: newMode === "online" ? "gemini-helium" : "qwen3.5:latest"
+      llm_model:
+        newMode === "online"
+          ? "gemini-helium"
+          : newMode === "offline"
+          ? "qwen3.5:latest"
+          : prev?.llm_model || "Not configured",
     }));
+
+    pendingModeRef.current = newMode;
+    if (isModeSyncingRef.current) {
+      return;
+    }
+
+    isModeSyncingRef.current = true;
     try {
-      await fetch(`${API_BASE_URL}/settings`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ app_mode: newMode }),
-      });
-      await loadHealthAndWorkspaces();
-      if (selectedCollection) {
-        await loadEmbeddingStatus(selectedCollection);
+      while (pendingModeRef.current !== null) {
+        const targetMode = pendingModeRef.current;
+        pendingModeRef.current = null;
+
+        try {
+          const res = await fetch(`${API_BASE_URL}/settings`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ app_mode: targetMode }),
+          });
+          if (pendingModeRef.current !== null) {
+            continue;
+          }
+          if (!res.ok) {
+            setUploadError("Could not switch mode — please try again.");
+          }
+          await refreshRuntimeState(selectedCollection);
+        } catch {
+          if (pendingModeRef.current !== null) {
+            continue;
+          }
+          setUploadError("Could not switch mode — please try again.");
+          await refreshRuntimeState(selectedCollection);
+        }
       }
-    } catch (e) {
-      console.error(e);
+    } finally {
+      isModeSyncingRef.current = false;
     }
   };
 
@@ -190,10 +277,7 @@ export default function Home() {
         llm_model: updatedData.llm_model,
       }));
     }
-    await loadHealthAndWorkspaces();
-    if (selectedCollection) {
-      await loadEmbeddingStatus(selectedCollection);
-    }
+    await refreshRuntimeState(selectedCollection);
   };
 
   const loadCollections = async (wsId: string) => {
@@ -256,6 +340,18 @@ export default function Home() {
     }
   };
 
+  const formatSyncModeLabel = (mode: string) => {
+    if (mode === "offline") return "100% Offline";
+    if (mode === "openai_compatible") return "Custom Provider";
+    return "Online (Gemini)";
+  };
+
+  const formatSyncShortModeLabel = (mode: string) => {
+    if (mode === "offline") return "Offline";
+    if (mode === "openai_compatible") return "Custom";
+    return "Online";
+  };
+
   const handleReindexCollection = async () => {
     if (!selectedCollection || isReindexing) return;
     setIsReindexing(true);
@@ -265,14 +361,15 @@ export default function Home() {
       const res = await api.reindexCollection(selectedCollection);
       await loadEmbeddingStatus(selectedCollection);
       if (res.status === "empty") {
-        setReindexNotice("No chunks to re-index in this collection.");
+        setReindexNotice("No files to sync in this collection yet.");
       } else {
+        const passageWord = res.reindexed_chunks === 1 ? "passage is" : "passages are";
         setReindexNotice(
-          `Re-indexed ${res.reindexed_chunks} chunks with ${res.embedding_model} (${res.embedding_dim}d) in ${(res.duration_ms / 1000).toFixed(2)}s.`
+          `Search index updated — all ${res.reindexed_chunks} ${passageWord} ready for ${formatSyncModeLabel(activeMode)} mode (${(res.duration_ms / 1000).toFixed(1)}s).`
         );
       }
     } catch (err: any) {
-      setUploadError(err.message || "Failed to re-index collection");
+      setUploadError(err.message || "Could not update search index");
     } finally {
       setIsReindexing(false);
     }
@@ -304,12 +401,12 @@ export default function Home() {
     }
   };
 
-  const handleSelectCollection = (colId: string) => {
-    if (colId === selectedCollection) return;
+  const clearThreadState = (clearQuestion: boolean = true) => {
     eventSourceRef.current?.close();
     eventSourceRef.current = null;
-    setSelectedCollection(colId);
     setResearchThread([]);
+    if (clearQuestion) setQuestion("");
+    setFollowUpQuestion("");
     setActiveInspector(null);
     setComparisonReport(null);
     setTimelineEvents([]);
@@ -318,8 +415,17 @@ export default function Home() {
     setTraceSpans([]);
     setStreamingMarkdown("");
     setActiveRunId(null);
+    setCurrentStage("");
+    setRunStatus("idle");
     setIsRunning(false);
     setUploadError(null);
+  };
+
+  const handleSelectCollection = (colId: string) => {
+    if (colId === selectedCollection) return;
+    clearThreadState(false);
+    setSelectedCollection(colId);
+    setViewerTarget(null);
     setReindexNotice(null);
     loadDocuments(colId);
     loadSavedRuns(colId);
@@ -347,6 +453,7 @@ export default function Home() {
       if (report && report.answer_markdown) {
         setResearchThread([report]);
         setCurrentStage("completed");
+        setRunStatus("completed");
         setTimelineEvents([]);
         setTracePlan(null);
         setTraceEvidence(report.evidence_packets || []);
@@ -385,17 +492,74 @@ export default function Home() {
 
   const uploadFilesList = async (files: FileList | File[]) => {
     if (!files || files.length === 0 || !selectedCollection) return;
+    const fileArr = Array.from(files);
     setIsUploading(true);
     setUploadError(null);
-    try {
-      for (let i = 0; i < files.length; i++) {
-        await api.uploadDocument(selectedCollection, files[i]);
+
+    if (fileArr.length === 1) {
+      try {
+        await api.uploadDocument(selectedCollection, fileArr[0]);
+        await loadDocuments(selectedCollection);
+        await loadEmbeddingStatus(selectedCollection);
+      } catch (err: any) {
+        setUploadError(err.message || "Failed to upload file");
+      } finally {
+        setIsUploading(false);
       }
-      await loadDocuments(selectedCollection);
-      await loadEmbeddingStatus(selectedCollection);
+      return;
+    }
+
+    try {
+      const targetCol = selectedCollection;
+      const job = await api.uploadDocumentsBatch(targetCol, fileArr);
+      setBatchUploadJob(job);
+      batchEventSourceRef.current?.close();
+
+      const es = new EventSource(`${API_BASE_URL}/uploads/batches/${encodeURIComponent(job.batch_id)}/stream`);
+      batchEventSourceRef.current = es;
+
+      es.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          const { event: eventType, data } = payload;
+          if (eventType === "batch_completed") {
+            setBatchUploadJob({ ...data, status: "completed" });
+            setIsUploading(false);
+            es.close();
+            batchEventSourceRef.current = null;
+            void loadDocuments(targetCol);
+            void loadEmbeddingStatus(targetCol);
+          } else if (data && typeof data.index === "number") {
+            setBatchUploadJob((prev) => {
+              if (!prev) return prev;
+              const nextFiles = prev.files.map((f) => (f.index === data.index ? { ...f, ...data } : f));
+              const succeeded = nextFiles.filter((f) => f.status === "completed").length;
+              const duplicates = nextFiles.filter((f) => f.status === "duplicate").length;
+              const failed = nextFiles.filter((f) => f.status === "failed").length;
+              return {
+                ...prev,
+                files: nextFiles,
+                succeeded,
+                duplicates,
+                failed,
+                completed_files: succeeded + duplicates + failed,
+              };
+            });
+          }
+        } catch (err) {
+          console.error("Batch SSE parse error", err);
+        }
+      };
+
+      es.onerror = () => {
+        es.close();
+        batchEventSourceRef.current = null;
+        setIsUploading(false);
+        void loadDocuments(targetCol);
+        void loadEmbeddingStatus(targetCol);
+      };
     } catch (err: any) {
-      setUploadError(err.message || "Failed to upload file");
-    } finally {
+      setUploadError(err.message || "Failed to start batch upload");
       setIsUploading(false);
     }
   };
@@ -450,7 +614,7 @@ export default function Home() {
     }
   };
 
-  const runInvestigation = async (queryText: string, isFollowUp: boolean = false) => {
+  const runInvestigation = async (queryText: string, isFollowUp: boolean = false, bypassCache: boolean = false) => {
     if (!queryText.trim() || !selectedCollection || isRunning) return;
 
     setIsRunning(true);
@@ -460,6 +624,7 @@ export default function Home() {
     setTraceEvidence([]);
     setTraceSpans([]);
     setCurrentStage("planning");
+    setRunStatus("running");
     setUploadError(null);
 
     if (!isFollowUp) {
@@ -481,7 +646,8 @@ export default function Home() {
         enable_web_search: enableWebSearch,
         compare_with_single_agent: compareSingleAgent,
         follow_up_previous_run_id: isFollowUp && researchThread.length > 0 ? researchThread[researchThread.length - 1].run_id : undefined,
-        conversation_history: historyPayload
+        conversation_history: historyPayload,
+        bypass_cache: bypassCache,
       });
       setActiveRunId(run_id);
 
@@ -531,6 +697,14 @@ export default function Home() {
                 message: `Model fallback: ${data.from_model} → ${data.to_model} (${data.reason || "transient error"})`,
               },
             ]);
+          } else if (eventType === "cache_hit") {
+            setTimelineEvents((prev) => [
+              ...prev,
+              {
+                stage: "completed",
+                message: `⚡ Instant cache hit (collection v${data.collection_version || 1} • ${data.duration_ms || 0}ms • $0.00)`,
+              },
+            ]);
           } else if (eventType === "span_recorded") {
             if (data?.span?.span_id) {
               setTraceSpans((prev) =>
@@ -539,6 +713,7 @@ export default function Home() {
             }
           } else if (eventType === "run_completed") {
             setCurrentStage("completed");
+            setRunStatus("completed");
             setResearchThread((prev) => [...prev, data.report]);
             if (data.report?.spans && data.report.spans.length > 0) {
               setTraceSpans(data.report.spans);
@@ -554,7 +729,7 @@ export default function Home() {
               bottomThreadRef.current?.scrollIntoView({ behavior: "smooth" });
             }, 100);
           } else if (eventType === "run_failed") {
-            setCurrentStage("completed");
+            setRunStatus("failed");
             setStreamingMarkdown("");
             setActiveRunId(null);
             setIsRunning(false);
@@ -563,7 +738,7 @@ export default function Home() {
             eventSourceRef.current = null;
             if (selectedCollection) loadSavedRuns(selectedCollection);
           } else if (eventType === "run_cancelled") {
-            setCurrentStage("completed");
+            setRunStatus("cancelled");
             setStreamingMarkdown("");
             setActiveRunId(null);
             setIsRunning(false);
@@ -582,12 +757,14 @@ export default function Home() {
         eventSourceRef.current = null;
         setActiveRunId(null);
         setStreamingMarkdown("");
+        setRunStatus("failed");
         setIsRunning(false);
         setUploadError("Lost connection to research event stream. Please try again.");
       };
     } catch (err: any) {
       setActiveRunId(null);
       setStreamingMarkdown("");
+      setRunStatus("failed");
       setIsRunning(false);
       setUploadError(err.message || "Failed to start run");
     }
@@ -604,7 +781,7 @@ export default function Home() {
 
   const downloadReport = (reportItem: FinalReport, format: "markdown" | "json") => {
     let content = "";
-    let filename = `research_report_${reportItem.run_id}.${format === "markdown" ? "md" : "json"}`;
+    const filename = `research_report_${reportItem.run_id}.${format === "markdown" ? "md" : "json"}`;
     let type = "text/plain";
 
     if (format === "markdown") {
@@ -627,7 +804,13 @@ export default function Home() {
 
   const handleCopyReport = async (reportItem: FinalReport) => {
     let content = `RESEARCH INVESTIGATION: ${reportItem.question}\n`;
-    content += `Execution Mode: ${reportItem.metrics.execution_mode === "offline" ? "100% Offline Local AI" : "Online Cloud AI"}`;
+    content += `Execution Mode: ${
+      reportItem.metrics.execution_mode === "offline"
+        ? "100% Offline Local AI"
+        : reportItem.metrics.execution_mode === "openai_compatible"
+        ? "BYO OpenAI-Compatible Endpoint"
+        : "Online Cloud AI"
+    }`;
     if (reportItem.metrics.model_used) content += ` • Model: ${reportItem.metrics.model_used}`;
     content += `\n\n=======================================================\n\n`;
     content += `${reportItem.answer_markdown}\n\n`;
@@ -665,12 +848,30 @@ export default function Home() {
     window.print();
   };
 
-  const isOnline = (healthInfo?.app_mode ?? "online") === "online";
-  const activeModelName = healthInfo?.llm_model || (isOnline ? "gemini-helium" : "qwen3.5:latest");
+  const activeMode: AppMode = (healthInfo?.app_mode as AppMode) || "online";
+  const isOnline = activeMode === "online";
+  const isUnconfiguredModel =
+    activeMode === "openai_compatible" &&
+    (!healthInfo?.llm_model || healthInfo?.llm_model === "unconfigured" || healthInfo?.llm_model === "Not configured");
+  const activeModeLabel =
+    activeMode === "offline"
+      ? "100% Offline"
+      : activeMode === "openai_compatible"
+      ? "Custom Provider"
+      : "Online (Gemini)";
+  const activeModeColor =
+    activeMode === "offline"
+      ? "text-emerald-400"
+      : activeMode === "openai_compatible"
+      ? "text-violet-400"
+      : "text-blue-400";
+  const activeModelName = isUnconfiguredModel
+    ? "Not configured"
+    : healthInfo?.llm_model || (isOnline ? "gemini-helium" : "qwen3.5:latest");
   const totalSessionCost = researchThread.reduce((sum, r) => sum + (r.metrics?.estimated_cost_usd || 0), 0);
 
   return (
-    <div className="min-h-screen p-4 md:p-8 space-y-8 max-w-7xl mx-auto">
+    <div className="min-h-screen p-4 md:p-8 space-y-6 max-w-7xl mx-auto">
       {/* Top Navigation & Status Banner */}
       <div className="glass-panel no-print p-4 md:p-5 rounded-3xl flex flex-col lg:flex-row lg:items-center justify-between gap-4 border border-slate-800 shadow-2xl min-h-[76px]">
         {/* Left: Brand & Status */}
@@ -684,26 +885,27 @@ export default function Home() {
                 Investigation Control Center
               </h1>
               <div className="inline-flex items-center gap-1 shrink-0">
-                {isCheckingProvider ? (
+                {isCheckingProvider || !providerStatus || providerStatus.mode !== activeMode ? (
                   <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-semibold text-slate-300">
                     <RefreshCw className="w-3 h-3 animate-spin text-blue-400" />
                     <span>Checking status...</span>
                   </span>
-                ) : providerStatus ? (
+                ) : (
                   <button
                     type="button"
                     onClick={() => {
-                      if (!providerStatus.ready && providerStatus.status !== "offline") {
-                        setIsSettingsOpen(true);
+                      if (!providerStatus.ready) {
+                        openSettings(providerStatus.mode);
                       } else {
                         loadProviderStatus();
                       }
                     }}
                     title={providerStatus.detail}
-                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
                       providerStatus.ready
                         ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20"
                         : providerStatus.status === "missing_key" ||
+                          providerStatus.status === "missing_config" ||
                           providerStatus.status === "model_missing" ||
                           providerStatus.status === "model_unavailable"
                         ? "bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20"
@@ -715,6 +917,7 @@ export default function Home() {
                         providerStatus.ready
                           ? "bg-emerald-400"
                           : providerStatus.status === "missing_key" ||
+                            providerStatus.status === "missing_config" ||
                             providerStatus.status === "model_missing" ||
                             providerStatus.status === "model_unavailable"
                           ? "bg-amber-400"
@@ -724,22 +927,28 @@ export default function Home() {
                     <span>
                       {providerStatus.ready
                         ? providerStatus.mode === "offline"
-                          ? `Ollama Ready`
-                          : `API Key Valid`
+                          ? "Ollama Ready"
+                          : providerStatus.mode === "openai_compatible"
+                          ? "Endpoint Ready"
+                          : "API Key Valid"
                         : providerStatus.status === "missing_key"
-                        ? "API Key Missing"
+                        ? "Add API Key →"
+                        : providerStatus.status === "missing_config"
+                        ? "Setup Required →"
                         : providerStatus.status === "invalid_key"
-                        ? "API Key Invalid"
+                        ? "Fix API Key →"
                         : providerStatus.status === "model_missing"
-                        ? "Model Missing"
+                        ? "Download Model →"
                         : providerStatus.status === "model_unavailable"
-                        ? "Model Unavailable"
+                        ? "Change Model →"
                         : providerStatus.mode === "offline"
-                        ? "Ollama Offline"
-                        : "API Unreachable"}
+                        ? "Ollama Offline →"
+                        : providerStatus.mode === "openai_compatible"
+                        ? "Endpoint Unreachable →"
+                        : "API Unreachable →"}
                     </span>
                   </button>
-                ) : null}
+                )}
                 <button
                   type="button"
                   onClick={loadProviderStatus}
@@ -753,19 +962,22 @@ export default function Home() {
               </div>
             </div>
             <p className="text-xs text-slate-400 whitespace-nowrap leading-tight mt-1">
-              Active Mode: <span className="font-semibold text-blue-400 uppercase">{healthInfo?.app_mode || "online"}</span> • Model: <span className="font-mono text-slate-300 font-medium">{activeModelName}</span>
+              Active Mode: <span className={`font-semibold ${activeModeColor}`}>{activeModeLabel}</span> • Model:{" "}
+              <span className={`font-mono font-medium ${isUnconfiguredModel ? "text-amber-300" : "text-slate-300"}`}>
+                {activeModelName}
+              </span>
             </p>
           </div>
         </div>
 
         {/* Right: Mode Switcher stacked above Actions & Cost Badge */}
         <div className="flex flex-col items-start lg:items-end gap-2.5">
-          {/* Top row: 1-Click Mode Switcher Buttons */}
-          <div className="flex items-center gap-1.5 bg-slate-950/80 p-1.5 rounded-2xl border border-slate-800 shrink-0">
+          {/* Top row: 1-Click 3-Way Mode Switcher Buttons */}
+          <div className="flex flex-wrap items-center gap-1.5 bg-slate-950/80 p-1.5 rounded-2xl border border-slate-800 shrink-0">
             <button
               onClick={() => handleQuickModeToggle("online")}
-              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                isOnline
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                activeMode === "online"
                   ? "bg-blue-600 text-white shadow-lg shadow-blue-600/30 border border-blue-400/40"
                   : "text-slate-400 hover:text-slate-200 hover:bg-slate-900"
               }`}
@@ -774,9 +986,21 @@ export default function Home() {
               <span>Online (Gemini)</span>
             </button>
             <button
+              onClick={() => handleQuickModeToggle("openai_compatible")}
+              title="Use OpenAI, Anthropic (Claude), OpenRouter, Groq, LM Studio, or vLLM"
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                activeMode === "openai_compatible"
+                  ? "bg-violet-600 text-white shadow-lg shadow-violet-600/30 border border-violet-400/40"
+                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-900"
+              }`}
+            >
+              <Plug className="w-3.5 h-3.5" />
+              <span>Custom Provider</span>
+            </button>
+            <button
               onClick={() => handleQuickModeToggle("offline")}
-              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                !isOnline
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                activeMode === "offline"
                   ? "bg-emerald-600 text-white shadow-lg shadow-emerald-600/30 border border-emerald-400/40"
                   : "text-slate-400 hover:text-slate-200 hover:bg-slate-900"
               }`}
@@ -789,7 +1013,7 @@ export default function Home() {
           {/* Bottom row: Actions & Cost Badge */}
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => setIsSettingsOpen(true)}
+              onClick={() => openSettings(activeMode)}
               className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-slate-900/90 border border-slate-700 hover:border-slate-500 text-xs font-semibold text-slate-200 hover:text-white transition-all shadow-md cursor-pointer shrink-0"
             >
               <Key className="w-3.5 h-3.5 text-blue-400" />
@@ -822,6 +1046,85 @@ export default function Home() {
 
       </div>
 
+      {/* Contextual Setup Guidance Banner (when active mode isn't ready) */}
+      {!isCheckingProvider && providerStatus && providerStatus.mode === activeMode && !providerStatus.ready && (() => {
+        const mode = providerStatus.mode;
+        const isCompat = mode === "openai_compatible";
+        const isOff = mode === "offline";
+        const bannerClasses = isCompat
+          ? "bg-violet-500/10 border-violet-500/30"
+          : isOff
+          ? "bg-emerald-500/10 border-emerald-500/30"
+          : "bg-blue-500/10 border-blue-500/30";
+        const iconWrapClasses = isCompat
+          ? "bg-violet-500/20 text-violet-300 border-violet-500/30"
+          : isOff
+          ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+          : "bg-blue-500/20 text-blue-300 border-blue-500/30";
+        const ctaClasses = isCompat
+          ? "bg-violet-600 hover:bg-violet-500 shadow-violet-600/20"
+          : isOff
+          ? "bg-emerald-600 hover:bg-emerald-500 shadow-emerald-600/20"
+          : "bg-blue-600 hover:bg-blue-500 shadow-blue-600/20";
+
+        const title = isCompat
+          ? providerStatus.status === "missing_config"
+            ? "Custom Provider isn't configured yet"
+            : "Custom Provider needs attention"
+          : isOff
+          ? providerStatus.status === "model_missing"
+            ? "Local Ollama model not downloaded"
+            : "Local Ollama engine isn't running"
+          : providerStatus.status === "missing_key"
+          ? "Google Gemini API key required"
+          : "Gemini connection needs attention";
+
+        const subtitle = isCompat
+          ? providerStatus.status === "missing_config"
+            ? "Connect OpenAI, Anthropic (Claude), OpenRouter, Groq, LM Studio, or vLLM in 3 quick steps."
+            : providerStatus.detail
+          : isOff
+          ? providerStatus.detail
+          : providerStatus.status === "missing_key"
+          ? "Add your Gemini API key to run cloud research, or switch to 100% Offline mode."
+          : providerStatus.detail;
+
+        const ctaLabel = isCompat
+          ? "Configure Provider →"
+          : isOff
+          ? "Setup Offline Model →"
+          : "Add Gemini Key →";
+
+        return (
+          <div
+            className={`no-print rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${bannerClasses}`}
+          >
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
+              <div className={`p-2 rounded-xl border shrink-0 ${iconWrapClasses}`}>
+                {isCompat ? (
+                  <Plug className="w-4 h-4" />
+                ) : isOff ? (
+                  <Shield className="w-4 h-4" />
+                ) : (
+                  <Key className="w-4 h-4" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white">{title}</div>
+                <div className="text-[11px] text-slate-300 mt-0.5 leading-snug">{subtitle}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => openSettings(mode)}
+              className={`shrink-0 px-4 py-2 rounded-xl text-xs font-semibold text-white shadow-lg transition-colors cursor-pointer whitespace-nowrap ${ctaClasses}`}
+            >
+              {ctaLabel}
+            </button>
+          </div>
+        );
+      })()}
+
       {/* Main Workspace Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         {/* Left Column: Sticky Claim Inspector, Collection, Ingestion & Saved Runs (4 cols) */}
@@ -836,6 +1139,8 @@ export default function Home() {
                 onSelectClaim={(c) =>
                   setActiveInspector((prev) => (prev ? { ...prev, claim: c } : null))
                 }
+                onInspectEvidence={handleInspectEvidence}
+                disableEscape={Boolean(viewerTarget)}
                 onClose={() => setActiveInspector(null)}
               />
             </div>
@@ -902,20 +1207,20 @@ export default function Home() {
               )}
             </div>
 
-            {/* Embedding-Mode Sync Banner & 1-Click Re-index */}
+            {/* Search Index Sync Banner & 1-Click Re-sync */}
             {embeddingStatus && embeddingStatus.total_chunks > 0 && (
               embeddingStatus.needs_reindex ? (
-                <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-[11px]">
+                <div
+                  className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-[11px]"
+                  title={`${embeddingStatus.mismatched_chunks}/${embeddingStatus.total_chunks} passages indexed with ${Object.keys(embeddingStatus.indexed_models).join(", ")}; active mode expects ${embeddingStatus.active_embedding_model}`}
+                >
                   <div className="flex items-start gap-2 text-amber-300 font-semibold">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                    <span>
-                      Embedding Mode Mismatch ({embeddingStatus.mismatched_chunks}/{embeddingStatus.total_chunks} chunks)
-                    </span>
+                    <span>Search Index Needs Updating</span>
                   </div>
                   <p className="text-amber-200/80 leading-relaxed">
-                    Indexed with <span className="font-mono">{Object.keys(embeddingStatus.indexed_models).join(", ")}</span>; active{" "}
-                    <span className="font-mono">{embeddingStatus.active_mode}</span> mode expects{" "}
-                    <span className="font-mono">{embeddingStatus.active_embedding_model}</span>. Semantic search falls back to BM25 until synced.
+                    These files were indexed under another mode. Keyword search still works, but re-syncing restores full smart search for{" "}
+                    <span className="font-semibold text-amber-100">{formatSyncModeLabel(embeddingStatus.active_mode)}</span> mode.
                   </p>
                   <button
                     type="button"
@@ -925,9 +1230,7 @@ export default function Home() {
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isReindexing ? "animate-spin" : ""}`} />
                     <span>
-                      {isReindexing
-                        ? "Re-indexing vectors..."
-                        : `Re-index Collection (${embeddingStatus.total_chunks})`}
+                      {isReindexing ? "Updating search index..." : "Update Search Index"}
                     </span>
                   </button>
                 </div>
@@ -935,9 +1238,13 @@ export default function Home() {
                 <div className="px-3 py-2 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-between gap-2 text-[11px]">
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-                    <span className="text-emerald-200 font-mono truncate" title={embeddingStatus.active_embedding_model}>
-                      Synced • {embeddingStatus.active_embedding_model}
-                      {embeddingStatus.active_embedding_dim > 0 ? ` (${embeddingStatus.active_embedding_dim}d)` : ""}
+                    <span
+                      className="text-emerald-200 font-medium truncate"
+                      title={`Synced with ${embeddingStatus.active_embedding_model}${
+                        embeddingStatus.active_embedding_dim > 0 ? ` (${embeddingStatus.active_embedding_dim}d)` : ""
+                      }`}
+                    >
+                      Search Ready ({formatSyncShortModeLabel(embeddingStatus.active_mode)})
                     </span>
                   </div>
                   <button
@@ -945,10 +1252,10 @@ export default function Home() {
                     onClick={handleReindexCollection}
                     disabled={isReindexing}
                     className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-700 text-[10px] font-semibold text-slate-300 hover:text-white shrink-0 cursor-pointer disabled:opacity-50"
-                    title="Re-compute embeddings for all chunks in this collection"
+                    title="Refresh search index for all files in this collection"
                   >
                     <RefreshCw className={`w-3 h-3 ${isReindexing ? "animate-spin" : ""}`} />
-                    <span>{isReindexing ? "Syncing..." : "Re-index"}</span>
+                    <span>{isReindexing ? "Syncing..." : "Re-sync"}</span>
                   </button>
                 </div>
               )
@@ -980,16 +1287,40 @@ export default function Home() {
                     key={doc.id}
                     className="p-3 rounded-2xl bg-slate-900/60 border border-slate-800/80 flex items-center justify-between text-xs hover:border-slate-700 transition-colors group"
                   >
-                    <div className="flex items-center gap-2 overflow-hidden pr-2 flex-1 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setViewerTarget({
+                          documentId: doc.id,
+                          title: doc.filename || doc.title || "Document",
+                        })
+                      }
+                      className="flex items-center gap-2 overflow-hidden pr-2 flex-1 min-w-0 text-left hover:text-blue-300 transition-colors cursor-pointer"
+                      title={`Preview ${doc.filename || doc.title || "Document"}`}
+                    >
                       <FileText className="w-4 h-4 text-blue-400 shrink-0" />
-                      <span className="truncate text-slate-100 font-semibold" title={doc.filename || doc.title || "Document"}>
+                      <span className="truncate text-slate-100 font-semibold group-hover:text-blue-200 transition-colors">
                         {doc.filename || doc.title || "Document"}
                       </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
                       <span className="text-[10px] text-slate-400 font-mono bg-slate-950 px-2 py-0.5 rounded-full shrink-0 border border-slate-800">
                         {doc.chunk_count} chunks
                       </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setViewerTarget({
+                            documentId: doc.id,
+                            title: doc.filename || doc.title || "Document",
+                          })
+                        }
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-blue-300 hover:bg-blue-950/40 border border-transparent hover:border-blue-900/40 transition-all cursor-pointer"
+                        title="Preview document"
+                        aria-label={`Preview ${doc.filename || doc.title || "Document"}`}
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1023,6 +1354,71 @@ export default function Home() {
                 </button>
               )}
             </div>
+
+            {/* Batch Upload Progress Queue */}
+            {batchUploadJob && (
+              <div className="p-3 rounded-2xl bg-slate-900/80 border border-slate-700/80 space-y-2 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-200 font-mono">
+                    {batchUploadJob.status === "running"
+                      ? `Indexing batch (${batchUploadJob.completed_files}/${batchUploadJob.total_files})...`
+                      : `Batch done: ${batchUploadJob.succeeded} indexed • ${batchUploadJob.duplicates} dup • ${batchUploadJob.failed} failed`}
+                  </span>
+                  {batchUploadJob.status === "completed" && (
+                    <button
+                      type="button"
+                      onClick={() => setBatchUploadJob(null)}
+                      className="text-slate-400 hover:text-white cursor-pointer font-semibold"
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-950 overflow-hidden border border-slate-800">
+                  <div
+                    className="h-full bg-blue-500 transition-all duration-300"
+                    style={{
+                      width: `${Math.round(
+                        (batchUploadJob.completed_files / Math.max(1, batchUploadJob.total_files)) * 100
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <div className="space-y-1 max-h-32 overflow-y-auto pr-1">
+                  {batchUploadJob.files.map((f) => (
+                    <div key={f.index} className="font-mono space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-slate-300">{f.filename}</span>
+                        <span
+                          className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] ${
+                            f.status === "completed"
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : f.status === "duplicate"
+                              ? "bg-amber-500/15 text-amber-300"
+                              : f.status === "failed"
+                              ? "bg-red-500/15 text-red-300"
+                              : "bg-blue-500/15 text-blue-300"
+                          }`}
+                          title={f.error || undefined}
+                        >
+                          {f.status}
+                        </span>
+                      </div>
+                      {(f.status === "failed" || f.status === "duplicate") && f.error && (
+                        <p
+                          className={`text-[10px] truncate font-sans ${
+                            f.status === "failed" ? "text-red-300/80" : "text-amber-300/80"
+                          }`}
+                          title={f.error}
+                        >
+                          {f.error}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Drag-and-Drop Upload Box */}
             <div
@@ -1206,15 +1602,8 @@ export default function Home() {
               </div>
               {researchThread.length > 0 && (
                 <button
-                  onClick={() => {
-                    setResearchThread([]);
-                    setQuestion("");
-                    setTimelineEvents([]);
-                    setTracePlan(null);
-                    setTraceEvidence([]);
-                    setTraceSpans([]);
-                  }}
-                  className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 transition-all"
+                  onClick={() => clearThreadState(true)}
+                  className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 transition-all cursor-pointer"
                 >
                   <RefreshCw className="w-3 h-3" />
                   <span>New Investigation Topic</span>
@@ -1272,7 +1661,7 @@ export default function Home() {
 
             {/* Options & Action */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
-              <div className="flex flex-wrap items-center gap-4">
+              <div className="flex flex-col gap-2">
                 <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -1334,11 +1723,13 @@ export default function Home() {
             <div className="space-y-4 no-print">
               <ExecutionTimeline
                 currentStage={currentStage}
+                runStatus={runStatus}
                 events={timelineEvents}
                 isRunning={isRunning}
                 plan={tracePlan}
                 retrievedEvidence={traceEvidence}
                 spans={traceSpans}
+                onInspectEvidence={(ev) => handleInspectEvidence(ev)}
               />
             </div>
           )}
@@ -1367,9 +1758,9 @@ export default function Home() {
           {researchThread.map((turnReport, idx) => (
             <div key={turnReport.run_id || idx} className="glass-panel p-6 md:p-8 rounded-3xl space-y-6 border border-slate-800 shadow-2xl relative">
               {/* Turn Header */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-slate-800 pb-4">
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-blue-400 bg-blue-500/10 px-2.5 py-0.5 rounded-full border border-blue-500/20">
                       {idx === 0 ? "Initial Investigation" : `Follow-Up Turn #${idx + 1}`}
                     </span>
@@ -1378,21 +1769,10 @@ export default function Home() {
                   <h2 className="text-base font-bold text-white">{turnReport.question}</h2>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {turnReport.single_agent_comparison && (
-                    <button
-                      onClick={() => setComparisonReport(turnReport)}
-                      className="no-print px-3 py-1.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-indigo-400 hover:bg-indigo-500/20 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Compare Baseline</span>
-                    </button>
-                  )}
-
-                  {/* 1-Click Copy to Clipboard Button */}
+                <div className="no-print shrink-0 grid grid-cols-2 gap-1.5">
                   <button
                     onClick={() => handleCopyReport(turnReport)}
-                    className={`no-print px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer shadow-sm ${
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-sm whitespace-nowrap ${
                       copiedTurnId === turnReport.run_id
                         ? "bg-emerald-600 text-white shadow-emerald-600/30"
                         : "bg-blue-600 hover:bg-blue-500 text-white shadow-blue-600/20"
@@ -1402,7 +1782,7 @@ export default function Home() {
                     {copiedTurnId === turnReport.run_id ? (
                       <>
                         <Check className="w-3.5 h-3.5" />
-                        <span>Copied to Clipboard!</span>
+                        <span>Copied!</span>
                       </>
                     ) : (
                       <>
@@ -1412,30 +1792,27 @@ export default function Home() {
                     )}
                   </button>
 
-                  {/* 1-Click Print / Save PDF Button */}
                   <button
                     onClick={handlePrintReport}
-                    className="no-print px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-all cursor-pointer border border-slate-700 hover:border-slate-500"
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer border border-slate-700 hover:border-slate-500 whitespace-nowrap"
                     title="Open browser print dialog to print or save as PDF"
                   >
                     <Printer className="w-3.5 h-3.5 text-blue-400" />
                     <span>Print / Save PDF</span>
                   </button>
 
-                  <span className="no-print text-slate-700 hidden sm:inline">•</span>
-
-                  {/* Secondary Technical Exports */}
                   <button
                     onClick={() => downloadReport(turnReport, "markdown")}
-                    className="no-print px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-all cursor-pointer border border-slate-800"
+                    className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer border border-slate-800 whitespace-nowrap"
                     title="Export raw markdown file"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Export MD</span>
                   </button>
+
                   <button
                     onClick={() => downloadReport(turnReport, "json")}
-                    className="no-print px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-all cursor-pointer border border-slate-800"
+                    className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer border border-slate-800 whitespace-nowrap"
                     title="Export raw JSON file"
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -1445,6 +1822,26 @@ export default function Home() {
               </div>
 
               {/* Execution Metrics Bar */}
+              {(() => {
+                const fallbackSpans = (turnReport.spans || []).filter(
+                  (s) => typeof s.attributes?.fallback_from === "string" && s.attributes.fallback_from.length > 0
+                );
+                const fallbackInfo =
+                  fallbackSpans.length > 0
+                    ? {
+                        fromModel: String(fallbackSpans[0].attributes?.fallback_from || ""),
+                        toModel: fallbackSpans[0].model || turnReport.metrics.model_used || "fallback model",
+                        reason:
+                          typeof fallbackSpans[0].attributes?.fallback_reason === "string" &&
+                          fallbackSpans[0].attributes.fallback_reason.length > 0
+                            ? String(fallbackSpans[0].attributes.fallback_reason)
+                            : "it was temporarily busy or unresponsive",
+                        stages: Array.from(new Set(fallbackSpans.map((s) => s.stage))),
+                      }
+                    : null;
+
+                return (
+                  <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-xs">
                 <div className="flex flex-wrap items-center gap-3">
                   <div className="flex items-center gap-1.5 text-slate-400 font-mono">
@@ -1458,32 +1855,92 @@ export default function Home() {
                   {turnReport.metrics.model_used && (
                     <>
                       <span className="text-slate-700">•</span>
-                      <div className="text-slate-400 font-mono">
-                        <span className="text-slate-500">Model:</span> <span className="text-slate-300 font-medium">{turnReport.metrics.model_used}</span>
+                      <div className="flex items-center gap-1.5 text-slate-400 font-mono">
+                        <span className="text-slate-500">Model:</span>{" "}
+                        <span className="text-slate-300 font-medium">{turnReport.metrics.model_used}</span>
+                        {fallbackInfo && (
+                          <span
+                            className="px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px] font-sans font-semibold whitespace-nowrap"
+                            title={`Switched from ${fallbackInfo.fromModel} because ${fallbackInfo.reason}`}
+                          >
+                            Backup Model
+                          </span>
+                        )}
                       </div>
                     </>
                   )}
                 </div>
 
-                {/* Prominent ROI / Cost Badge */}
-                {turnReport.metrics.execution_mode === "offline" ? (
-                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono text-xs shadow-sm shadow-emerald-500/10">
-                    <Coins className="w-3.5 h-3.5 text-emerald-400" />
-                    <span className="font-semibold text-emerald-400">Cost: $0.00</span>
-                    <span className="text-emerald-600 font-bold">•</span>
-                    <span className="text-emerald-200 font-medium">
-                      Saved ~${(turnReport.metrics.estimated_cost_saved_usd ?? 0.02).toFixed(3)} vs Cloud
-                    </span>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-500/10 border border-blue-500/30 text-blue-300 font-mono text-xs shadow-sm shadow-blue-500/10">
-                    <Zap className="w-3.5 h-3.5 text-blue-400" />
-                    <span className="font-medium text-blue-300">
-                      Cloud Cost: ~${(turnReport.metrics.estimated_cost_usd ?? 0).toFixed(4)}
-                    </span>
-                  </div>
-                )}
+                <div className="flex items-center gap-2 flex-wrap">
+                  {turnReport.single_agent_comparison && (
+                    <button
+                      type="button"
+                      onClick={() => setComparisonReport(turnReport)}
+                      className="no-print px-2.5 py-1 rounded-lg bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 hover:bg-indigo-500/20 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Compare Baseline</span>
+                    </button>
+                  )}
+
+                  {/* Prominent ROI / Cost Badge */}
+                  {turnReport.cached ? (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-500/15 border border-amber-500/35 text-amber-200 font-mono text-xs shadow-sm">
+                        <Zap className="w-3.5 h-3.5 text-amber-400" />
+                        <span className="font-semibold">
+                          Cached (v{turnReport.cache_collection_version || 1} • $0.00)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => runInvestigation(turnReport.question, false, true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 cursor-pointer disabled:opacity-50"
+                        title="Bypass cache and run the full 4-stage pipeline fresh"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Re-run Fresh</span>
+                      </button>
+                    </div>
+                  ) : turnReport.metrics.execution_mode === "offline" ||
+                  (turnReport.metrics.execution_mode === "openai_compatible" &&
+                    (turnReport.metrics.estimated_cost_usd ?? 0) === 0 &&
+                    (turnReport.metrics.estimated_cost_saved_usd ?? 0) > 0) ? (
+                    <div className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono text-xs shadow-sm shadow-emerald-500/10">
+                      <Coins className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="font-semibold text-emerald-400">Cost: $0.00</span>
+                      <span className="text-emerald-600 font-bold">•</span>
+                      <span className="text-emerald-200 font-medium">
+                        Saved ~${(turnReport.metrics.estimated_cost_saved_usd ?? 0.02).toFixed(3)} vs Cloud
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-500/10 border border-blue-500/30 text-blue-300 font-mono text-xs shadow-sm shadow-blue-500/10">
+                      <Zap className="w-3.5 h-3.5 text-blue-400" />
+                      <span className="font-medium text-blue-300">
+                        Cloud Cost: ~${(turnReport.metrics.estimated_cost_usd ?? 0).toFixed(4)}
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
+
+              {fallbackInfo && (
+                <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-100/90 flex items-start gap-2 leading-relaxed">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="text-amber-300">Used Backup Model:</strong>{" "}
+                    <code className="font-mono text-amber-100">{fallbackInfo.fromModel}</code> couldn&apos;t complete this run because{" "}
+                    <em>{fallbackInfo.reason}</em>, so we automatically switched to{" "}
+                    <code className="font-mono text-amber-100">{fallbackInfo.toModel}</code>. Your default setting is still{" "}
+                    <code className="font-mono text-amber-100">{fallbackInfo.fromModel}</code> and will be used again automatically once it recovers.
+                  </span>
+                </div>
+              )}
+                  </div>
+                );
+              })()}
 
               {/* Verified Claim Pills Ledger */}
               <div className="space-y-3 pt-2">
@@ -1496,23 +1953,38 @@ export default function Home() {
                     <ClaimPill
                       key={claim.claim_id}
                       claim={claim}
-                      onClick={() =>
+                      isActive={Boolean(
+                        activeInspector &&
+                          activeInspector.claim.claim_id.toLowerCase() === claim.claim_id.toLowerCase()
+                      )}
+                      onClick={() => {
                         setActiveInspector({
                           claim,
                           claims: turnReport.claims,
                           evidenceItems: turnReport.evidence_packets || [],
-                        })
-                      }
+                        });
+                        const normId = claim.claim_id.toLowerCase().replace(/-/g, "_");
+                        window.requestAnimationFrame(() => {
+                          const container = document.querySelector(
+                            `[data-turn-run-id="${CSS.escape(turnReport.run_id)}"]`
+                          );
+                          const targetBtn = container?.querySelector<HTMLElement>(
+                            `[data-claim-id="${CSS.escape(normId)}"]`
+                          );
+                          targetBtn?.scrollIntoView({ behavior: "smooth", block: "center" });
+                        });
+                      }}
                     />
                   ))}
                 </div>
               </div>
 
               {/* Markdown Report Body */}
-              <div className="border-t border-slate-800 pt-6">
+              <div data-turn-run-id={turnReport.run_id} className="border-t border-slate-800 pt-6">
                 <ReportViewer
                   markdown={turnReport.answer_markdown}
                   claims={turnReport.claims}
+                  activeClaimId={activeInspector?.claim.claim_id ?? null}
                   onSelectClaim={(claim) =>
                     setActiveInspector({
                       claim,
@@ -1601,6 +2073,8 @@ export default function Home() {
               onSelectClaim={(c) =>
                 setActiveInspector((prev) => (prev ? { ...prev, claim: c } : null))
               }
+              onInspectEvidence={handleInspectEvidence}
+              disableEscape={Boolean(viewerTarget)}
               onClose={() => setActiveInspector(null)}
             />
           </div>
@@ -1623,7 +2097,11 @@ export default function Home() {
       {/* In-App Settings Modal */}
       <SettingsModal
         isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
+        initialTab={settingsInitialTab}
+        onClose={() => {
+          setIsSettingsOpen(false);
+          setSettingsInitialTab(undefined);
+        }}
         onSettingsSaved={handleSettingsSaved}
       />
 
@@ -1631,22 +2109,22 @@ export default function Home() {
       <ResetModal
         isOpen={isResetOpen}
         onClose={() => setIsResetOpen(false)}
-        onResetThread={() => {
-          setResearchThread([]);
-          setQuestion("");
-          setFollowUpQuestion("");
-          setActiveInspector(null);
-          setComparisonReport(null);
-        }}
+        onResetThread={() => clearThreadState(true)}
         onFullResetComplete={() => {
-          setResearchThread([]);
-          setQuestion("");
-          setFollowUpQuestion("");
-          setActiveInspector(null);
-          setComparisonReport(null);
+          clearThreadState(true);
+          setViewerTarget(null);
           loadHealthAndWorkspaces();
         }}
       />
+
+      {/* In-App Source Document Viewer Modal */}
+      {viewerTarget && (
+        <DocumentViewerModal
+          key={`${viewerTarget.documentId}:${viewerTarget.locator || ""}`}
+          target={viewerTarget}
+          onClose={() => setViewerTarget(null)}
+        />
+      )}
     </div>
   );
 }
