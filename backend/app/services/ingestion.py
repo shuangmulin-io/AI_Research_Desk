@@ -57,9 +57,13 @@ def _format_markdown_table(rows: List[List[Any]]) -> str:
         return ""
 
     padded = [r + [""] * (col_count - len(r)) for r in cleaned_rows]
-    header = "| " + " | ".join(padded[0]) + " |"
-    sep = "| " + " | ".join(["---"] * col_count) + " |"
-    body = ["| " + " | ".join(r) + " |" for r in padded[1:]]
+    non_empty_cols = [c for c in range(col_count) if any(r[c] for r in padded)]
+    if len(non_empty_cols) < 2:
+        return ""
+    trimmed = [[r[c] for c in non_empty_cols] for r in padded]
+    header = "| " + " | ".join(trimmed[0]) + " |"
+    sep = "| " + " | ".join(["---"] * len(non_empty_cols)) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in trimmed[1:]]
     return "\n".join([header, sep, *body])
 
 
